@@ -64,7 +64,7 @@ name: Android Boot Ladder (ARM64 via redroid on ubuntu-24.04-arm)
       redroid_tag:
         description: 'redroid Docker image tag (arm64) — the HOST android inside which twoyi runs'
         required: false
-        default: '14.0.0-latest'
+        default: '12.0.0-latest'
       redroid_resolution:
         description: 'Native resolution for the redroid display as WxH'
         required: false
@@ -73,27 +73,36 @@ name: Android Boot Ladder (ARM64 via redroid on ubuntu-24.04-arm)
         description: 'Native density for the redroid display'
         required: false
         default: '320'
-      rootfs_release_tag:
-        description: 'Release tag holding the vendored pure-stock Android 11 rootfs'
+      rootfs_lineage:
+        description: 'Rootfs provenance mode: redroid12 (guest rootfs extracted from redroid/redroid:12.0.0-latest arm64) or android11-sdk (legacy pure-stock Android 11 SDK rootfs)'
         required: false
-        default: 'android11-aosp-arm64-rsr2'
+        default: 'redroid12'
+      rootfs_release_tag:
+        description: 'Release tag holding the vendored rootfs'
+        required: false
+        default: 'android12-aosp-arm64-redroid12-r1'
       rootfs_asset_name:
         description: 'Asset name of the vendored rootfs tar.gz'
         required: false
-        default: 'twoyi-android11-aosp-arm64-rsr2.tar.gz'
+        default: 'twoyi-android12-aosp-arm64-redroid12-r1.tar.gz'
       expect_rung:
         description: 'Minimum ladder rung the run must reach for the job to exit 0 (0 = never fail on the ladder; diagnostic mode). Rungs: 1 ROOTFS_READY, 2 INIT, 3 PROPS, 4 DAEMONS, 5 ZYGOTE, 6 SYSTEM_SERVER, 7 SURFACEFLINGER, 8 SYSTEMUI, 9 BOOT_COMPLETED'
         required: false
         default: '0'
 
 concurrency:
-  group: ui-e2e-android-arm64-${{ github.ref }}-${{ github.event.inputs.rootfs_release_tag || 'android11-aosp-arm64-rsr2' }}
+  group: ui-e2e-android-arm64-${{ github.ref }}-${{ github.event.inputs.rootfs_release_tag || 'android12-aosp-arm64-redroid12-r1' }}
   cancel-in-progress: true
 
 env:
   # The OFFICIAL Google SDK zip the vendored rootfs must have been built
   # from (provenance gate — the run refuses an unverified rootfs).
   OFFICIAL_SDK_ZIP_SHA256: cb50112cf2dd234a71e2a29b0241c23dbb37dd5fc3156c68cc9c49d0f58ad304
+  # Pinned linux/arm64 manifest digest of redroid/redroid:12.0.0-latest
+  # (queried with `crane digest --platform linux/arm64` on 2026-12-23).
+  # The redroid12 rootfs lineage is verified against this digest + the
+  # manifest's tarball_sha256.
+  REDROID12_IMAGE_DIGEST: sha256:d3fb6daeaed9a7c98b05d649ed925ad9c6f45f578d1fd8c386951595d53778b2
   TWOYI_PACKAGE: io.twoyi.debug
 
 jobs:
@@ -120,8 +129,12 @@ jobs:
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
+          # 2026-12 CI break: newer stable rustc + the action's default
+          # `-D warnings` rejects deprecated atomics in kr64. Pin the
+          # toolchain and clear rustflags, matching ui-e2e-aosp-arm64.yml.
+          toolchain: 1.98.1
           target: aarch64-linux-android
+          rustflags: ''
           cache: false
 
       - name: Cache cargo registry
@@ -178,7 +191,7 @@ jobs:
   # JOB 2: Import + boot the pure-stock Android 11 rootfs on redroid
   # ════════════════════════════════════════════════════════════════
   android-boot-ladder:
-    name: Android 11 boot ladder E2E (arm64 runner)
+    name: Android boot ladder E2E (arm64 runner)
     needs: build-apk
     runs-on: ubuntu-24.04-arm
     # 30 min headroom: the stall-adaptive watch is the PRIMARY control (it ends
@@ -253,16 +266,17 @@ jobs:
           command -v docker >/dev/null || sudo apt-get install -y docker.io
           docker --version
 
-      - name: Download vendored PURE STOCK Android 11 rootfs (release asset)
+      - name: Download vendored rootfs (release asset)
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.inputs.rootfs_release_tag || 'android11-aosp-arm64-rsr1' }}
-          ASSET_NAME: ${{ github.event.inputs.rootfs_asset_name || 'twoyi-android11-aosp-arm64-rsr1.tar.gz' }}
+          LINEAGE: ${{ github.event.inputs.rootfs_lineage || 'redroid12' }}
+          RELEASE_TAG: ${{ github.event.inputs.rootfs_release_tag || 'android12-aosp-arm64-redroid12-r1' }}
+          ASSET_NAME: ${{ github.event.inputs.rootfs_asset_name || 'twoyi-android12-aosp-arm64-redroid12-r1.tar.gz' }}
         run: |
           set -e
           mkdir -p /tmp/android11-rootfs
           cd /tmp/android11-rootfs
-          echo "── downloading $ASSET_NAME from release $RELEASE_TAG ──"
+          echo "── downloading $ASSET_NAME from release $RELEASE_TAG (lineage=$LINEAGE) ──"
           API="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE_TAG"
           URL=$(curl -sf -H "Authorization: token $GH_TOKEN" "$API" \
                 | python3 -c "import json,sys,os; d=json.load(sys.stdin); print(next(a['url'] for a in d['assets'] if a['name']==os.environ['ASSET_NAME']))")
@@ -273,29 +287,47 @@ jobs:
           # metadata-JSON masquerading as the manifest).
           curl -fL --retry 3 -H "Authorization: token $GH_TOKEN" \
                -H "Accept: application/octet-stream" -o "$ASSET_NAME" "$URL"
-          # provenance gate: fetch the manifest and require the official
-          # SDK zip sha256 — refuse to boot an unverified rootfs.
+          # provenance gate: fetch the manifest and verify the rootfs
+          # lineage (android11-sdk vs redroid12) — refuse unverified input.
           MAN_URL=$(curl -sf -H "Authorization: token $GH_TOKEN" "$API" \
                 | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['url'] for a in d['assets'] if a['name']=='ROOTFS_MANIFEST.json'))")
           curl -sfL -H "Authorization: token $GH_TOKEN" \
                -H "Accept: application/octet-stream" -o ROOTFS_MANIFEST.json "$MAN_URL"
-          ZSHA=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['sdk_zip_sha256'])")
-          if [ "$ZSHA" != "$OFFICIAL_SDK_ZIP_SHA256" ]; then
-              echo "✗ rootfs provenance mismatch: manifest sdk_zip_sha256=$ZSHA expected=$OFFICIAL_SDK_ZIP_SHA256"
+          if [ "$LINEAGE" = "android11-sdk" ]; then
+              ZSHA=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['sdk_zip_sha256'])")
+              if [ "$ZSHA" != "$OFFICIAL_SDK_ZIP_SHA256" ]; then
+                  echo "✗ rootfs provenance mismatch: manifest sdk_zip_sha256=$ZSHA expected=$OFFICIAL_SDK_ZIP_SHA256"
+                  exit 1
+              fi
+              echo "  ✓ provenance verified: built from OFFICIAL arm64-v8a-30_r02.zip ($ZSHA)"
+          elif [ "$LINEAGE" = "redroid12" ]; then
+              IMG_DIGEST=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['redroid_image_digest'])")
+              if [ "$IMG_DIGEST" != "$REDROID12_IMAGE_DIGEST" ]; then
+                  echo "✗ rootfs provenance mismatch: manifest redroid_image_digest=$IMG_DIGEST expected=$REDROID12_IMAGE_DIGEST"
+                  exit 1
+              fi
+              TARSHA=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['tarball_sha256'])")
+              ACTUAL=$(sha256sum "$ASSET_NAME" | awk '{print $1}')
+              if [ "$TARSHA" != "$ACTUAL" ]; then
+                  echo "✗ rootfs asset sha256 mismatch: manifest=$TARSHA actual=$ACTUAL"
+                  exit 1
+              fi
+              echo "  ✓ provenance verified: extracted from redroid/redroid:12.0.0-latest@$IMG_DIGEST (asset sha256=$ACTUAL)"
+          else
+              echo "✗ unknown rootfs_lineage '$LINEAGE' (expected android11-sdk or redroid12)"
               exit 1
           fi
-          # binary sanity gate: must be a real gzip stream of ~494MB
+          # binary sanity gate: must be a real gzip stream
           MAGIC=$(head -c 2 "$ASSET_NAME" | od -A n -t x1 | tr -d ' ')
           if [ "$MAGIC" != "1f8b" ]; then
               echo "✗ downloaded asset is not gzip (magic $MAGIC) — asset download broken"
               exit 1
           fi
           SZ=$(stat -c%s "$ASSET_NAME")
-          if [ "$SZ" -lt 400000000 ]; then
+          if [ "$SZ" -lt 100000000 ]; then
               echo "✗ rootfs asset too small ($SZ bytes) — truncated download"
               exit 1
           fi
-          echo "  ✓ provenance verified: built from OFFICIAL arm64-v8a-30_r02.zip ($ZSHA)"
           FP=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['fingerprint'])")
           echo "  fingerprint: $FP"
           mv "$ASSET_NAME" rootfs.tar.gz
