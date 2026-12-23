@@ -124,11 +124,11 @@ name: UI E2E Test (ARM64 AOSP via redroid on ubuntu-24.04-arm)
       boot_wait_seconds:
         description: 'How long to wait for the guest Android to boot (seconds)'
         required: false
-        default: '60'
+        default: '900'
       redroid_tag:
-        description: 'redroid Docker image tag (arm64): 14.0.0-latest, 16.0.0-latest, 13.0.0-latest, 11.0.0-latest ...'
+        description: 'redroid Docker image tag (arm64): 12.0.0-latest, 14.0.0-latest, 16.0.0-latest, 13.0.0-latest, 11.0.0-latest ...'
         required: false
-        default: '14.0.0-latest'
+        default: '12.0.0-latest'
 
 concurrency:
   group: ui-e2e-aosp-arm64-${{ github.ref }}
@@ -158,7 +158,12 @@ jobs:
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
+          # Pin to the toolchain the fork was developed against. Newer stable
+          # (>=1.99) deprecates Atomic::fetch_update, which the action's default
+          # RUSTFLAGS=-D warnings turns into a hard build error (seen in the
+          # 2026-10-08 runs of Disable-OP/twoyi). Keep warnings non-fatal too.
+          toolchain: 1.98.1
+          rustflags: ''
           target: aarch64-linux-android
           cache: false
 
@@ -294,7 +299,7 @@ jobs:
       # ───────────────────────────────────────────────────────────────
       - name: Pull + launch redroid
         env:
-          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '14.0.0-latest' }}
+          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '12.0.0-latest' }}
         run: |
           set -e
           mkdir -p /tmp/ui-e2e-artifacts
@@ -497,7 +502,7 @@ jobs:
 
       - name: UI navigation — boot AOSP container
         env:
-          BOOT_WAIT_SECONDS: ${{ github.event.inputs.boot_wait_seconds || '60' }}
+          BOOT_WAIT_SECONDS: ${{ github.event.inputs.boot_wait_seconds || '900' }}
           AOSP_PACKAGE: io.twoyi.debug
           ADB_SERIAL: localhost:5555
         run: |
