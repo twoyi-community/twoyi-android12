@@ -255,14 +255,35 @@ jobs:
           # kernel — install it ALWAYS (a preinstalled adb must not skip
           # this: run 33986239077 failed on exactly that).
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              linux-modules-extra-$(uname -r) \
-              android-tools-adb
+          # Native arm64 adb is required. linux-modules-extra-$(uname -r) may
+          # not be published yet for the runner kernel (2026-12: 7.0.0-1020-azure);
+          # in that case binder_linux is expected in linux-modules or built in,
+          # so probe below instead of failing the whole step on apt.
+          sudo apt-get install -y --no-install-recommends android-tools-adb
+          if ! sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+              echo "  ? linux-modules-extra-$(uname -r) unavailable �� probing existing modules"
+          fi
           adb version | head -2
-          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+          echo "���� Load binderfs + mount at /dev/binderfs ����"
+          echo "  kernel: $(uname -r)"
+          ls -la "/lib/modules/$(uname -r)/kernel/drivers/android/" 2>&1 || true
+          find "/lib/modules/$(uname -r)" -name 'binder_linux.ko*' 2>/dev/null || true
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
           sudo mkdir -p /dev/binderfs
-          sudo mount -t binder binder /dev/binderfs
+          mountpoint -q /dev/binderfs || sudo mount -t binder binder /dev/binderfs || true
           ls -la /dev/binderfs/
+          if [ ! -e /dev/binderfs/binder ]; then
+              echo "  ? binderfs has no binder device �� cannot run redroid"
+              exit 1
+          fi
+          # redroid 16.0.0-latest auto-detects binderfs at /dev/binderfs,
+          # but older tags (10-15, incl. 12.0.0-latest) hard-code
+          # /dev/binder, /dev/hwbinder, /dev/vndbinder �� expose the
+          # binderfs nodes there for them.
+          sudo ln -sfn /dev/binderfs/binder /dev/binder
+          sudo ln -sfn /dev/binderfs/hwbinder /dev/hwbinder
+          sudo ln -sfn /dev/binderfs/vndbinder /dev/vndbinder
+          ls -la /dev/binder /dev/hwbinder /dev/vndbinder
           command -v docker >/dev/null || sudo apt-get install -y docker.io
           docker --version
 
@@ -335,7 +356,7 @@ jobs:
 
       - name: Pull + launch redroid
         env:
-          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '14.0.0-latest' }}
+          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '12.0.0-latest' }}
           REDROID_RESOLUTION: ${{ github.event.inputs.redroid_resolution || '720x1600' }}
           REDROID_DPI: ${{ github.event.inputs.redroid_dpi || '320' }}
         run: |
@@ -353,7 +374,7 @@ jobs:
               androidboot.redroid_width=720 androidboot.redroid_height=1600 \
               androidboot.redroid_dpi=$REDROID_DPI
           sudo docker logs -f redroid > /tmp/ui-e2e-artifacts/redroid.log 2>&1 &
-          BOOT_TIMEOUT=120
+          BOOT_TIMEOUT=240
           WAITED=0
           while [ "$WAITED" -lt "$BOOT_TIMEOUT" ]; do
               adb connect localhost:5555 >/dev/null 2>&1 || true
@@ -366,7 +387,7 @@ jobs:
           [ "$ABI" = "arm64-v8a" ] || { echo "✗ ABI $ABI"; exit 1; }
           echo "  ✓ redroid arm64-v8a ready (the twoyi HOST)"
 
-      - name: Install APK + push pure Android 11 rootfs
+      - name: Install APK + push vendored rootfs
         run: |
           set -e
           ADB="adb -s localhost:5555"
@@ -391,7 +412,7 @@ jobs:
           APK=$(ls app/build/outputs/apk/debuggable/*.apk | head -1)
           $ADB install -t -g "$APK" || { echo "✗ install failed"; exit 1; }
           echo "  ✓ APK installed"
-          echo "── Pushing pure-stock Android 11 rootfs (~494MB) ──"
+          echo "── Pushing vendored rootfs (release asset) ──"
           PUSH_OK=0
           for ATTEMPT in 1 2 3 4 5; do
             if $ADB push /tmp/android11-rootfs/rootfs.tar.gz /sdcard/Download/rootfs.tar.gz; then
