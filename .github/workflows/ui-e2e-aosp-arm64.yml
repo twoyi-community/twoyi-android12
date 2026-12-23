@@ -267,9 +267,14 @@ jobs:
 
           echo "── Install kernel modules + native arm64 adb ──"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              linux-modules-extra-$(uname -r) \
-              android-tools-adb
+          # Native arm64 adb is required. linux-modules-extra-$(uname -r) may
+          # not be published yet for the runner kernel (2026-12: 7.0.0-1020-azure);
+          # in that case binder_linux is expected in linux-modules or built in,
+          # so probe below instead of failing the whole step on apt.
+          sudo apt-get install -y --no-install-recommends android-tools-adb
+          if ! sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+              echo "  ⚠ linux-modules-extra-$(uname -r) unavailable — probing existing modules"
+          fi
 
           echo "── adb sanity gate (v5) ──"
           # The ONLY adb on PATH must be Ubuntu's NATIVE arm64 build.
@@ -281,14 +286,25 @@ jobs:
           echo "  ✓ native adb executes on $(uname -m)"
 
           echo "── Load binderfs + mount at /dev/binderfs ──"
-          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+          echo "  kernel: $(uname -r)"
+          ls -la "/lib/modules/$(uname -r)/kernel/drivers/android/" 2>&1 || true
+          find "/lib/modules/$(uname -r)" -name 'binder_linux.ko*' 2>/dev/null || true
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
           sudo mkdir -p /dev/binderfs
-          sudo mount -t binder binder /dev/binderfs
+          mountpoint -q /dev/binderfs || sudo mount -t binder binder /dev/binderfs || true
           ls -la /dev/binderfs/
-          # NOTE: redroid 16.0.0-latest auto-detects binderfs at /dev/binderfs
-          # (issue redroid-doc #859). The /dev/binder char-device symlinks
-          # we used in v4.0-v4.2 were a workaround for older tags (10-15)
-          # that hard-coded /dev/binder; they're not needed for 16.0.0-latest.
+          if [ ! -e /dev/binderfs/binder ]; then
+              echo "  ✗ binderfs has no binder device — cannot run redroid"
+              exit 1
+          fi
+          # redroid 16.0.0-latest auto-detects binderfs at /dev/binderfs
+          # (issue redroid-doc #859), but older tags (10-15, incl. 12.0.0-latest)
+          # hard-code /dev/binder, /dev/hwbinder, /dev/vndbinder — expose the
+          # binderfs nodes there for them.
+          sudo ln -sfn /dev/binderfs/binder /dev/binder
+          sudo ln -sfn /dev/binderfs/hwbinder /dev/hwbinder
+          sudo ln -sfn /dev/binderfs/vndbinder /dev/vndbinder
+          ls -la /dev/binder /dev/hwbinder /dev/vndbinder
           echo "  ✓ binderfs mounted"
 
           command -v docker >/dev/null || sudo apt-get install -y docker.io
