@@ -5813,9 +5813,51 @@ fn flatten_apex_payloads(cfg: &Config) {
             }
         }
     }
+    // 6-Z590: flattened-APEX-layout rootfs support (redroid 12).
+    // redroid 12 ships the APEXes ALREADY flattened as directories under
+    // /system/apex/<name>/{apex_manifest.pb,bin,lib64,...} — there are no
+    // *.apex ZIP payloads for the loop above to extract. But Android's
+    // guest-visible flattened-APEX device layout is /apex/<name>/**, and
+    // every /system/bin symlink + linkerconfig + linker namespace points
+    // there. With {rootfs}/apex empty, linkerconfig's libapexutil failed
+    // to read all 21 /apex/<apex>/apex_manifest.pb files (run
+    // 51254911249 kmsg lines 506-526) and every /apex/<name>/... load
+    // returned ENOENT. Expose each flattened dir with a guest-relative
+    // symlink {stage_root}/<name> -> ../system/apex/<name> so both the
+    // no-namespace path translation ({rootfs}/apex/<name>) and the
+    // namespace bind-stacker (stage_root = {rootfs}/apex.twoyi) resolve it.
+    let stage_for_flat = apex_stage_root.clone();
+    let (flat_found, flat_created) = expose_flattened_apex_dirs(&cfg.rootfs, &stage_for_flat);
+    if flat_found > 0 {
+        info!(
+            "[KR64][apex] 6-Z590 FLATTENED-APEX-LAYOUT: {} dir(s) under {}/system/apex, exposed {} at {}/<name>",
+            flat_found, cfg.rootfs, flat_created, apex_stage_root
+        );
+        // The rn507 dex2oat64 linker-closure class (6-Z528): when the ART
+        // libs only live under the flattened apex, materialize the
+        // /system/lib64 -> /apex/com.android.art/lib64 symlinks for staged
+        // execs whose AT_EXECFN lands in the [system] namespace. Same
+        // helper as the .apex-extraction path above.
+        let art_link = format!("{}/{}", apex_stage_root, ART_APEX_NAME);
+        if Path::new(&format!("{}/lib64", art_link)).is_dir() {
+            match z528_materialize_art_linker_closure(&cfg.rootfs, &art_link) {
+                Ok((count, names)) if count > 0 => info!(
+                    "[KR64][apex] 6-Z528 ART-LINKER-CLOSURE: {} linker path(s) into /system/lib64: {}",
+                    count, names
+                ),
+                Ok(_) => info!(
+                    "[KR64][apex] 6-Z528 ART-LINKER-CLOSURE: /system/lib64 already carries the closure (0 materialized)"
+                ),
+                Err(e) => warning!(
+                    "[KR64][apex] 6-Z528 ART-LINKER-CLOSURE failed: {}",
+                    e
+                ),
+            }
+        }
+    }
     info!(
-        "[KR64][apex] apex: flattened {} payload(s) (skipped {}, failed {}) (6-Z305t-2)",
-        flattened, skipped, failed
+        "[KR64][apex] apex: flattened {} payload(s) (skipped {}, failed {}) (6-Z305t-2) + flattened-layout dirs={} exposed={} (6-Z590)",
+        flattened, skipped, failed, flat_found, flat_created
     );
     // 6-Z526: the on-device SOURCE integrity line — the import-corruption
     // verdict needs the per-boot source sizes (the release tarball's
@@ -5843,6 +5885,109 @@ fn flatten_apex_payloads(cfg: &Config) {
     if !source_line.is_empty() {
         info!("[KR64][apex] 6-Z526 APEX-SOURCES: {}", source_line);
     }
+}
+
+/// 6-Z590: create one guest-relative symlink `{stage_root}/{link_name}` ->
+/// `../system/apex/{dir_name}` if absent or wrong. Returns true if created
+/// (or replaced a stale link/empty dir).
+fn expose_one_flattened_apex(rootfs: &str, stage_root: &str, dir_name: &str, link_name: &str) -> bool {
+    let _ = rootfs;
+    let expected = format!("../system/apex/{}", dir_name);
+    let link = format!("{}/{}", stage_root, link_name);
+    let need_link = match std::fs::symlink_metadata(&link) {
+        Err(_) => true,
+        Ok(md) if md.file_type().is_symlink() => match std::fs::read_link(&link) {
+            Ok(t) => t.to_string_lossy() != expected,
+            Err(_) => true,
+        },
+        Ok(md) if md.is_dir() => {
+            if Path::new(&format!("{}/apex_manifest.pb", link)).exists() {
+                false
+            } else {
+                let is_empty = std::fs::read_dir(&link)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false);
+                if is_empty {
+                    let _ = std::fs::remove_dir(&link);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        Ok(_) => false,
+    };
+    if !need_link {
+        return false;
+    }
+    if let Err(e) = std::fs::create_dir_all(stage_root) {
+        warning!("[KR64][apex] 6-Z590: cannot create {}: {}", stage_root, e);
+        return false;
+    }
+    if let Ok(md) = std::fs::symlink_metadata(&link) {
+        if md.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+    #[cfg(unix)]
+    match std::os::unix::fs::symlink(&expected, &link) {
+        Ok(()) => {
+            info!(
+                "[KR64][apex] 6-Z590: exposed flattened apex {} -> {}",
+                link, expected
+            );
+            return true;
+        }
+        Err(e) => warning!(
+            "[KR64][apex] 6-Z590: symlink {} -> {} failed: {}",
+            link, expected, e
+        ),
+    }
+    false
+}
+
+/// 6-Z590: expose a flattened-APEX-layout rootfs's `/system/apex/<name>/`
+/// directories at `{stage_root}/<name>` via guest-relative symlinks
+/// (`../system/apex/<name>`). Returns `(flattened_dir_count, links_created)`.
+/// Idempotent: an existing symlink to the same target, or a real directory
+/// that already contains `apex_manifest.pb`, is left untouched.
+/// When the manifest name differs from the directory name (redroid 12:
+/// `com.android.vndk.current` ships manifest `com.android.vndk.v31`, and
+/// linkerconfig reads `/apex/com.android.vndk.v31/...`), an additional
+/// alias symlink under the manifest name is created.
+fn expose_flattened_apex_dirs(rootfs: &str, stage_root: &str) -> (usize, usize) {
+    let src_dir = format!("{}/system/apex", rootfs);
+    let entries = match std::fs::read_dir(&src_dir) {
+        Ok(e) => e,
+        Err(_) => return (0, 0),
+    };
+    let mut found = 0usize;
+    let mut created = 0usize;
+    for entry in entries.flatten() {
+        let name = match entry.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if name.ends_with(".apex") {
+            continue;
+        }
+        let src = format!("{}/{}", src_dir, name);
+        if !Path::new(&src).is_dir() || !Path::new(&format!("{}/apex_manifest.pb", src)).exists() {
+            continue;
+        }
+        found += 1;
+        if expose_one_flattened_apex(rootfs, stage_root, &name, &name) {
+            created += 1;
+        }
+        if let Some(manifest_name) = crate::apex_extract::flattened_apex_manifest_name(&src) {
+            if manifest_name != name && manifest_name.chars().all(|c| c.is_ascii_graphic()) {
+                if expose_one_flattened_apex(rootfs, stage_root, &name, &manifest_name) {
+                    created += 1;
+                }
+            }
+        }
+    }
+    (found, created)
 }
 
 /// 6-Z523d: the apex-tree CENSUS + mid-run REPAIR — the rn503 flip hedge.
@@ -5881,29 +6026,49 @@ pub(crate) fn apex_tree_census_and_repair(rootfs: &str, data_dir: &str) -> bool 
     // the MANIFEST name, not the file name — 6-Z305t-7).
     let src_dir = format!("{}/system/apex", rootfs);
     let mut sources: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // 6-Z590: flattened-APEX layout (redroid 12) — /system/apex/<name>/ dirs
+    // with apex_manifest.pb instead of *.apex ZIP payloads.
+    let mut flattened_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(entries) = std::fs::read_dir(&src_dir) {
         for entry in entries.flatten() {
             let name = match entry.file_name().into_string() {
                 Ok(n) => n,
                 Err(_) => continue,
             };
-            if !name.ends_with(".apex") {
-                continue;
+            if name.ends_with(".apex") {
+                let path = format!("{}/{}", src_dir, name);
+                let manifest = crate::apex_extract::apex_manifest_name(&path)
+                    .unwrap_or_else(|| name.trim_end_matches(".apex").to_string());
+                sources.insert(manifest, path);
+            } else {
+                let dir = format!("{}/{}", src_dir, name);
+                if Path::new(&dir).is_dir()
+                    && Path::new(&format!("{}/apex_manifest.pb", dir)).exists()
+                {
+                    flattened_dirs.insert(name);
+                }
             }
-            let path = format!("{}/{}", src_dir, name);
-            let manifest = crate::apex_extract::apex_manifest_name(&path)
-                .unwrap_or_else(|| name.trim_end_matches(".apex").to_string());
-            sources.insert(manifest, path);
         }
     }
     // 2. the census: a package-bearing apex is DAMAGED when its priv-app
-    // dir is missing or empty (the scan-empty signature).
+    // dir is missing or empty (the scan-empty signature). Apexes this
+    // rootfs does not ship at all (sources + flattened dirs both absent)
+    // are not part of the census — the PACKAGE_BEARING list is the
+    // Android 11 AOSP set while redroid 12 ships a different subset.
     let mut damaged: Vec<&str> = Vec::new();
+    let mut checked_packages = 0usize;
     for name in PACKAGE_BEARING {
+        if !sources.contains_key(name) && !flattened_dirs.contains(name) {
+            continue;
+        }
+        checked_packages += 1;
         let priv_app = format!("{}/apex/{}/priv-app", rootfs, name);
         let has_entries = std::fs::read_dir(&priv_app)
             .map(|mut rd| rd.next().is_some())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || std::fs::read_dir(format!("{}/system/apex/{}/priv-app", rootfs, name))
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false);
         if !has_entries {
             damaged.push(name);
         }
@@ -5924,11 +6089,18 @@ pub(crate) fn apex_tree_census_and_repair(rootfs: &str, data_dir: &str) -> bool 
     // flags the apex damaged so the repair re-extracts it in place.
     // (6-Z526: the key-file set is the module-level ART_APEX_KEY_FILES,
     // shared with the flatten's post-extraction verification.)
+    let art_in_rootfs =
+        sources.contains_key(ART_APEX_NAME) || flattened_dirs.contains(ART_APEX_NAME);
     let mut art_key_missing: Vec<&str> = Vec::new();
-    for f in ART_APEX_KEY_FILES {
-        let path = format!("{}/apex/{}/{}", rootfs, ART_APEX_NAME, f);
-        if !std::path::Path::new(&path).exists() {
-            art_key_missing.push(f);
+    if art_in_rootfs {
+        for f in ART_APEX_KEY_FILES {
+            let path = format!("{}/apex/{}/{}", rootfs, ART_APEX_NAME, f);
+            let src_path = format!("{}/system/apex/{}/{}", rootfs, ART_APEX_NAME, f);
+            if !std::path::Path::new(&path).exists()
+                && !std::path::Path::new(&src_path).exists()
+            {
+                art_key_missing.push(f);
+            }
         }
     }
     let art_damaged = !art_key_missing.is_empty();
@@ -5940,11 +6112,30 @@ pub(crate) fn apex_tree_census_and_repair(rootfs: &str, data_dir: &str) -> bool 
         );
         damaged.push(ART_APEX_NAME);
     }
-    let checked = PACKAGE_BEARING.len() + 1; // the 6 package apexes + the art key-file census
-                                             // 3. the repair: re-extract each damaged apex from its source.
+    let checked = checked_packages + 1; // shipped package apexes + the art key-file census
+                                        // 3. the repair: re-extract each damaged apex from its source.
     let mut repaired = 0usize;
     for name in &damaged {
         let Some(src) = sources.get(*name) else {
+            if flattened_dirs.contains(*name) {
+                // Flattened-APEX layout: the tree is a real directory under
+                // /system/apex/<name>; repair only the guest-visible
+                // /apex/<name> link (works for both no-namespace
+                // {rootfs}/apex and namespace {rootfs}/apex.twoyi staging).
+                let stage = if Path::new(&format!("{}/apex.twoyi", rootfs)).is_dir() {
+                    format!("{}/apex.twoyi", rootfs)
+                } else {
+                    format!("{}/apex", rootfs)
+                };
+                let (_, made) = expose_flattened_apex_dirs(rootfs, &stage);
+                if made > 0 {
+                    repaired += made;
+                    info!(
+                        "[KR64][apex] 6-Z523 APEX-TREE-REPAIR: {} flattened dir re-exposed at {} ({} link(s))",
+                        name, stage, made
+                    );
+                }
+            }
             info!(
                 "[KR64][apex] 6-Z523 APEX-TREE-REPAIR: {} damaged but NO source .apex found in {} — cannot repair",
                 name, src_dir

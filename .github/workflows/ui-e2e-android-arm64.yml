@@ -64,7 +64,7 @@ name: Android Boot Ladder (ARM64 via redroid on ubuntu-24.04-arm)
       redroid_tag:
         description: 'redroid Docker image tag (arm64) — the HOST android inside which twoyi runs'
         required: false
-        default: '12.0.0-latest'
+        default: '14.0.0-latest'
       redroid_resolution:
         description: 'Native resolution for the redroid display as WxH'
         required: false
@@ -201,8 +201,10 @@ jobs:
     # flight) while the guest was still actively progressing. At the 30-min
     # cap, rn279 was cut mid-PMS dexopt-churn (61 successful dex2oats, the
     # package_native waitForService poll alive, zero era deaths) — the
-    # 6-Z329-honest boot is dexopt-BOUND, not stuck; give it 55 minutes.
-    timeout-minutes: 55
+    # 6-Z329-honest boot is dexopt-BOUND, not stuck. Android 12 guest: the
+    # 735 MB rootfs import + push alone takes ~35 min on the hosted runner,
+    # so give the ladder 90 minutes.
+    timeout-minutes: 90
     # 6-Z461 (rn428 evidence-gap): the agent-side API token rotates and the
     # new one lacks the actions scope — the actions-artifact zip download
     # 403s ("You must have the actions scope to download artifacts") even
@@ -356,12 +358,13 @@ jobs:
 
       - name: Pull + launch redroid
         env:
-          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '12.0.0-latest' }}
+          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '14.0.0-latest' }}
           REDROID_RESOLUTION: ${{ github.event.inputs.redroid_resolution || '720x1600' }}
           REDROID_DPI: ${{ github.event.inputs.redroid_dpi || '320' }}
         run: |
           set -e
           mkdir -p /tmp/ui-e2e-artifacts
+          cp /tmp/android11-rootfs/ROOTFS_MANIFEST.json /tmp/ui-e2e-artifacts/ROOTFS_MANIFEST.json || true
           sudo docker pull "redroid/redroid:$REDROID_TAG"
           sudo docker run -itd --rm --privileged \
               --name redroid \
@@ -377,20 +380,20 @@ jobs:
           BOOT_TIMEOUT=240
           WAITED=0
           while [ "$WAITED" -lt "$BOOT_TIMEOUT" ]; do
-              adb connect localhost:5555 >/dev/null 2>&1 || true
-              BOOTED=$(adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+              timeout 15 adb connect localhost:5555 >/dev/null 2>&1 || true
+              BOOTED=$(timeout 20 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
               [ "$BOOTED" = "1" ] && { echo "  ✓ redroid booted after ${WAITED}s"; break; }
               sleep 5; WAITED=$((WAITED+5))
           done
           [ "$BOOTED" = "1" ] || { sudo docker logs redroid | tail -100; exit 1; }
-          ABI=$(adb -s localhost:5555 shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r' || true)
+          ABI=$(timeout 20 adb -s localhost:5555 shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r' || true)
           [ "$ABI" = "arm64-v8a" ] || { echo "✗ ABI $ABI"; exit 1; }
           echo "  ✓ redroid arm64-v8a ready (the twoyi HOST)"
 
       - name: Install APK + push vendored rootfs
         run: |
           set -e
-          ADB="adb -s localhost:5555"
+          ADB="timeout 45 adb -s localhost:5555"
           $ADB shell settings put global immersive_mode_confirmations confirmed || true
           # ── 6-Z305t-71: neutralize the HOST's phantom process killer ──
           # Ladder #133 decode: from +134s the redroid HOST's ActivityManager
@@ -410,12 +413,12 @@ jobs:
           echo "  phantom-killer: max_phantom_processes=$($ADB shell device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '\r')"
           $ADB shell settings put global settings_enable_monitor_phantom_procs false || true
           APK=$(ls app/build/outputs/apk/debuggable/*.apk | head -1)
-          $ADB install -t -g "$APK" || { echo "✗ install failed"; exit 1; }
+          timeout 180 $ADB install -t -g "$APK" || { echo "✗ install failed"; exit 1; }
           echo "  ✓ APK installed"
           echo "── Pushing vendored rootfs (release asset) ──"
           PUSH_OK=0
           for ATTEMPT in 1 2 3 4 5; do
-            if $ADB push /tmp/android11-rootfs/rootfs.tar.gz /sdcard/Download/rootfs.tar.gz; then
+            if timeout 1800 $ADB push /tmp/android11-rootfs/rootfs.tar.gz /sdcard/Download/rootfs.tar.gz; then
               PUSH_OK=1; echo "  ✓ push succeeded on attempt $ATTEMPT"; break
             fi
             echo "  ⚠ push attempt $ATTEMPT failed — retrying in 10s"; sleep 10
@@ -512,6 +515,27 @@ jobs:
           # to the container, decisive for the rn310-313 death class.
           sudo dmesg -T 2>/dev/null | grep -iE 'oom|out of memory|killed process|memory cgroup' \
             > /tmp/ui-e2e-artifacts/runner-dmesg-oom.txt 2>&1 || true
+
+          # ── 6-Z590: guest-rootfs APEX exposure + linkerconfig state ──
+          # Verifies the flattened-APEX-layout mapping ({rootfs}/apex/<name>
+          # -> ../system/apex/<name>) and whether linkerconfig wrote the
+          # default ld.config.txt with the real apex namespaces.
+          timeout 30 sudo docker exec redroid sh -c \
+            "r=/data/user/0/io.twoyi.debug/profiles/default/rootfs; \
+             echo '== rootfs/apex'; ls -la \$r/apex 2>/dev/null | head -40; \
+             for n in com.android.runtime com.android.art com.android.conscrypt; do \
+               echo \"== /apex/\$n/apex_manifest.pb\"; \
+               stat -c '%s bytes %N' \$r/apex/\$n/apex_manifest.pb 2>&1; \
+             done; \
+             echo '== linkerconfig/default'; ls -la \$r/linkerconfig/default 2>/dev/null | head -20; \
+             grep -aE '^(dir\.|namespace\.|\\[)' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -80" \
+            > /tmp/ui-e2e-artifacts/apex-linkerconfig-forensics.txt 2>&1 || true
+          # HOST redroid container diagnostics (kernel + container log) —
+          # bench-side liveness context alongside the guest artifacts.
+          timeout 20 sudo docker exec redroid dmesg 2>&1 | tail -n 300 \
+            > /tmp/ui-e2e-artifacts/redroid-dmesg.txt || true
+          sudo docker logs redroid 2>&1 | tail -n 300 \
+            > /tmp/ui-e2e-artifacts/redroid-container.log || true
 
           # ── final evidence dumps (docker exec — survives adb death) ──
           # 6-Z305n iter-4: EVERY dump is `timeout`-wrapped and size-bounded.

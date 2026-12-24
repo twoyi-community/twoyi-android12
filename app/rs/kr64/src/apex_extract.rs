@@ -658,6 +658,14 @@ pub fn apex_manifest_name(apex_path: &str) -> Option<String> {
     parse_apex_manifest_name(&pb)
 }
 
+/// 6-Z590: read the field-1 `name` from an already-flattened APEX directory's
+/// `apex_manifest.pb` (redroid 12 /system/apex/<name>/ layout). Returns None if
+/// the file is missing or not a valid manifest.
+pub fn flattened_apex_manifest_name(apex_dir: &str) -> Option<String> {
+    let pb = std::fs::read(format!("{}/apex_manifest.pb", apex_dir)).ok()?;
+    parse_apex_manifest_name(&pb)
+}
+
 /// Parse the field-1 name out of an apex_manifest.pb byte string.
 fn parse_apex_manifest_name(pb: &[u8]) -> Option<String> {
     if pb.first() != Some(&0x0A) {

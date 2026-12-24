@@ -174,6 +174,12 @@ def main(art, out_path):
     # construction; the line shape is verified framework format (host
     # logcat ground truth rn328: 'Start proc 668:com.android.systemui/
     # u0a64 for service {...}').
+    # 6-Z590: the guest's own kmsg mirror ({rootfs}/dev/__kmsg__). It is
+    # written ONLY by the guest init (kr64 redirects guest /dev/kmsg to
+    # this file), so init's second-stage / service-start / linkerconfig
+    # lines here are guest-attributed evidence (the HOST redroid kmsg is
+    # not this file).
+    kmsg = read(os.path.join(art, "dev-__kmsg__"))
     watch = read(os.path.join(art, "docker-exec-watch.log"))
     watch_rows = []
     for offset, rows in parse_watch_samples(watch):
@@ -205,11 +211,20 @@ def main(art, out_path):
         rung, stage = 1, "ROOTFS_READY"
     # 2 INIT_STARTED — kr64 trace ONLY (host also has an init; ps is void)
     if hit("INIT_STARTED", r"init first stage started!", kr_all, "kr64") or \
-       hit("INIT_STARTED", r"exec(?:ve)?.{0,60}/init\b", kr_all, "kr64"):
+       hit("INIT_STARTED", r"exec(?:ve)?.{0,60}/init\b", kr_all, "kr64") or \
+       hit("INIT_STARTED", r"init second stage started!", kmsg, "guest-kmsg"):
         rung, stage = 2, "INIT_STARTED"
+    # 6-Z590: Android 12 init second stage is a distinct milestone from the
+    # first-stage exec: record its own evidence (not a ladder rung) so a
+    # stall between second-stage setup and service starts is visible.
+    hit("INIT_SECOND_STAGE", r"init second stage started!", kmsg, "guest-kmsg")
+    hit("LINKERCONFIG", r"linkerconfig|/linkerconfig/", kmsg, "guest-kmsg")
     # 3 PROPERTY_SERVICE — prop wire / property area evidence
-    if hit("PROPERTY_SERVICE", r"prop_msg|property.*set|__properties__|z111_apply_property_set", kr_all, "kr64") or \
-       hit("PROPERTY_SERVICE", r"property_info +\d+|properties_serial +\d+", props, "property-area"):
+    # (`__properties__` alone is NOT proof: kr64 logs "clean property area"
+    # before init runs; require a created area file with a size or a real
+    # property-set wire event).
+    if hit("PROPERTY_SERVICE", r"prop_msg|property.*set|z111_apply_property_set", kr_all, "kr64") or \
+       hit("PROPERTY_SERVICE", r"property_info\s+\(?\d+|properties_serial +\d+", props, "property-area"):
         rung, stage = 3, "PROPERTY_SERVICE"
     # 4..8 — GUEST SUBTREE ONLY, with 6-Z367 klog fallbacks.
     # The ps subtree disappears whenever the BENCH dies after the guest
@@ -225,18 +240,21 @@ def main(art, out_path):
     # captures the real line — no speculative patterns).
     if hit("CORE_DAEMONS", r"\bservicemanager\b|\bvold\b|\bkeystore2\b|\blogd\b", guest_names, "guest-ps") or \
        hit("CORE_DAEMONS", r"\bservicemanager\b|\bvold\b|\bkeystore2\b|\blogd\b", watch_names_text, "watch-ps") or \
-       hit("CORE_DAEMONS", r"starting service '(?:servicemanager|logd|vold|keystore2|hwservicemanager)'", kr_all, "kr64-klog"):
+       hit("CORE_DAEMONS", r"starting service '(?:servicemanager|logd|vold|keystore2|hwservicemanager)'", kr_all, "kr64-klog") or \
+       hit("CORE_DAEMONS", r"init: starting service '(?:servicemanager|logd|vold|keystore2|hwservicemanager)'", kmsg, "guest-kmsg"):
         rung, stage = 4, "CORE_DAEMONS"
     if hit("ZYGOTE", r"zygote", guest_names, "guest-ps") or \
        hit("ZYGOTE", r"zygote", watch_names_text, "watch-ps") or \
-       hit("ZYGOTE", r"starting service 'zygote'", kr_all, "kr64-klog"):
+       hit("ZYGOTE", r"starting service 'zygote", kr_all, "kr64-klog") or \
+       hit("ZYGOTE", r"init: starting service 'zygote", kmsg, "guest-kmsg"):
         rung, stage = 5, "ZYGOTE"
     if hit("SYSTEM_SERVER", r"system_server", guest_names, "guest-ps") or \
        hit("SYSTEM_SERVER", r"system_server", watch_names_text, "watch-ps"):
         rung, stage = 6, "SYSTEM_SERVER"
     if hit("SURFACEFLINGER", r"surfaceflinger", guest_names, "guest-ps") or \
        hit("SURFACEFLINGER", r"surfaceflinger", watch_names_text, "watch-ps") or \
-       hit("SURFACEFLINGER", r"starting service 'surfaceflinger'", kr_all, "kr64-klog"):
+       hit("SURFACEFLINGER", r"starting service 'surfaceflinger'", kr_all, "kr64-klog") or \
+       hit("SURFACEFLINGER", r"init: starting service 'surfaceflinger'", kmsg, "guest-kmsg"):
         rung, stage = 7, "SURFACEFLINGER"
     # 6-Z494 (rn469 decode): the app processes' ps NAME column is the
     # kernel comm (prctl PR_SET_NAME), truncated to 15 chars —
@@ -299,9 +317,30 @@ def main(art, out_path):
             snippet = (line[-1] if line else "")[:240]
             blockers.append({"kind": label, "line": snippet})
 
+    # 6-Z590: honest ROM label from the provenance manifest copied into the
+    # artifact bundle by the workflow (falls back to "unknown" if absent).
+    manifest = {}
+    try:
+        with open(os.path.join(art, "ROOTFS_MANIFEST.json")) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        pass
+    lineage = manifest.get("lineage", "")
+    if lineage == "redroid12":
+        rom_label = "Android %s (SDK %s) %s — redroid12 rootfs [%s]" % (
+            manifest.get("android_release", "12"),
+            manifest.get("sdk", "31"),
+            manifest.get("abi", "arm64-v8a"),
+            manifest.get("fingerprint", ""))
+    elif lineage == "android11-sdk":
+        rom_label = "pure-stock-android11-aosp-arm64 (RSR1.210722.013.A4)"
+    else:
+        rom_label = "unknown-lineage rootfs (see ROOTFS_MANIFEST.json)"
+
     result = {
         "suite": "android-boot-ladder",
-        "rom": "pure-stock-android11-aosp-arm64 (RSR1.210722.013.A4)",
+        "rom": rom_label,
+        "rootfs_lineage": lineage or None,
         "rung": rung,
         "stage": stage,
         "stage_meaning": next((m for r, s, m in LADDER if r == rung),

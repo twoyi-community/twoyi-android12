@@ -6753,8 +6753,33 @@ static int no_props(void) {
 //
 // System mode ONLY (no_props() — the delegated path); recovery keeps
 // the in-memory table and never fires this (the corpus unchanged).
+// 6-Z589: helper-thread signal hygiene. The shlib constructor runs inside
+// the guest init process BEFORE SecondStageMain installs its SIGCHLD
+// signalfd (and blocks SIGCHLD in the main thread). Threads created in the
+// constructor therefore inherit the still-UNBLOCKED SIGCHLD mask; when init
+// later blocks SIGCHLD only in its main thread, these helper threads stay
+// eligible to receive process-directed SIGCHLD. The kernel delivers it to
+// an unblocked helper thread, whose default action (ignore) dequeues and
+// discards it. Init's epoll_wait was already woken for the signalfd,
+// SecondStageMain's pre-handler ReapAnyOutstandingChildren() reaps the
+// child, and HandleSignalFd's blocking read(signalfd) then sleeps forever
+// (rn544 / run 51254911249: Android 12 init deadlocked in signalfd_dequeue
+// right after the first `exec` service child exited).
+//
+// Helper threads never need signals. Block the full set at entry so every
+// process-directed signal stays pending for the guest's own handlers /
+// signalfd. bionic's pthread_create trampoline resets the child's mask to
+// the creator's mask just before calling this function, so the block must
+// happen here rather than in the creator.
+static void helper_thread_block_all_signals(void) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+}
+
 static void *z489b_boot_notify_thread(void *arg) {
     (void)arg;
+    helper_thread_block_all_signals();
     static const char *z489b_names[2] = {"TWOYI_BOOT_SOCK", "TWOYI_SOCK"};
     for (int attempt = 0; attempt < 480; attempt++) { // 480 × 250 ms = 120 s
         for (int i = 0; i < 2; i++) {
@@ -9570,6 +9595,7 @@ static void patch_open_family_gots(void);
 // already-patched slots as ALREADY.
 static void *gotfix_dlopen_window_thread(void *arg) {
     (void)arg;
+    helper_thread_block_all_signals();
     int last_mods = gotfix_count_modules();
     for (int round = 0; round < 120; round++) { // 120 × 500ms = 60s window
         struct timespec ts;
@@ -9611,6 +9637,7 @@ static void *gotfix_dlopen_window_thread(void *arg) {
 // (recovery keeps its byte-identical behavior; its stdio works).
 static void *stdin_watchdog_thread(void *arg) {
     (void)arg;
+    helper_thread_block_all_signals();
     for (int round = 0; round < 240; round++) { // 240 × 500ms = 120s
         // 6-Z305t-75d: REPAIR FIRST, sleep LAST. The v1 loop slept 500ms
         // before its first repair pass — ladder #168: the zygote's own
