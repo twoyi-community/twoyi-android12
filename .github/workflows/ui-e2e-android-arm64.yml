@@ -64,7 +64,7 @@ name: Android Boot Ladder (ARM64 via redroid on ubuntu-24.04-arm)
       redroid_tag:
         description: 'redroid Docker image tag (arm64) — the HOST android inside which twoyi runs'
         required: false
-        default: '14.0.0-latest'
+        default: '12.0.0-latest'
       redroid_resolution:
         description: 'Native resolution for the redroid display as WxH'
         required: false
@@ -358,7 +358,7 @@ jobs:
 
       - name: Pull + launch redroid
         env:
-          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '14.0.0-latest' }}
+          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '12.0.0-latest' }}
           REDROID_RESOLUTION: ${{ github.event.inputs.redroid_resolution || '720x1600' }}
           REDROID_DPI: ${{ github.event.inputs.redroid_dpi || '320' }}
         run: |
