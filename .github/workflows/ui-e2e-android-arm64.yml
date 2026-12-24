@@ -413,12 +413,12 @@ jobs:
           echo "  phantom-killer: max_phantom_processes=$($ADB shell device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '\r')"
           $ADB shell settings put global settings_enable_monitor_phantom_procs false || true
           APK=$(ls app/build/outputs/apk/debuggable/*.apk | head -1)
-          timeout 180 $ADB install -t -g "$APK" || { echo "✗ install failed"; exit 1; }
+          timeout 180 adb -s localhost:5555 install -t -g "$APK" || { echo "✗ install failed"; exit 1; }
           echo "  ✓ APK installed"
           echo "── Pushing vendored rootfs (release asset) ──"
           PUSH_OK=0
           for ATTEMPT in 1 2 3 4 5; do
-            if timeout 1800 $ADB push /tmp/android11-rootfs/rootfs.tar.gz /sdcard/Download/rootfs.tar.gz; then
+            if timeout 1800 adb -s localhost:5555 push /tmp/android11-rootfs/rootfs.tar.gz /sdcard/Download/rootfs.tar.gz; then
               PUSH_OK=1; echo "  ✓ push succeeded on attempt $ATTEMPT"; break
             fi
             echo "  ⚠ push attempt $ATTEMPT failed — retrying in 10s"; sleep 10
