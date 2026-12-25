@@ -549,6 +549,7 @@ jobs:
           timeout 30 sudo docker exec redroid sh -c \
             "r=/data/user/0/io.twoyi.debug/profiles/default/rootfs; \
              echo '== rootfs/apex'; ls -la \$r/apex 2>/dev/null | head -40; \
+             echo '== dev/arm32'; ls -la \$r/dev/arm32 2>/dev/null | head -12; \
              echo '== rootfs/apex/com.android.runtime (entries)'; ls -la \$r/apex/com.android.runtime 2>/dev/null | head -24; \
              echo '== apex-info-list.xml'; stat -c '%s bytes mode=%a %N' \$r/apex/apex-info-list.xml 2>&1; head -c 2500 \$r/apex/apex-info-list.xml 2>&1; echo; \
              for n in com.android.runtime com.android.art com.android.conscrypt com.android.vndk.v31; do \
