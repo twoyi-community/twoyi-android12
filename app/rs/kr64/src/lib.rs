@@ -6546,6 +6546,77 @@ fn normalize_linkerconfig_perms(rootfs: &str) {
     }
 }
 
+/// 6-Z591b: materialize init.rc early-init's linkerconfig bind VIEW as a
+/// relative symlink so the guest linker finds its generated config.
+///
+/// AOSP 12 init.rc early-init runs:
+///   exec -- /system/bin/bootstrap/linkerconfig --target /linkerconfig/bootstrap
+///   copy /linkerconfig/bootstrap/ld.config.txt /linkerconfig/default/ld.config.txt
+///   mount none /linkerconfig/bootstrap /linkerconfig bind rec
+/// That last mount is what makes bionic's DEFAULT config path
+/// `/linkerconfig/ld.config.txt` serve the freshly generated bootstrap
+/// config. In the no-namespace ptrace path the guest init's libc mount()
+/// is virtualized by libtwoyi_loader_shlib.so (recorded in g_mounts,
+/// returns 0), so no mount syscall reaches kr64's 6-Z305t-9
+/// materializer and `{rootfs}/linkerconfig/ld.config.txt` never appears.
+/// Run 51488111194 guest logcat proved the consequence: EVERY guest
+/// process logged `Warning: failed to find generated linker configuration
+/// from "/linkerconfig/ld.config.txt"` and ran with no namespaces
+/// (legacy fallback; `libandroidicu.so` not found in namespace
+/// (default)). Android 11 rootfs survived that through its static
+/// `/system/etc/ld.config.txt` fallback; redroid 12 ships none (only the
+/// generated config), so the bind view is boot-critical.
+///
+/// The bind's only semantic effect is exposing bootstrap/ld.config.txt at
+/// `/linkerconfig/ld.config.txt`; represent it as a relative symlink that
+/// follows whatever the staged linkerconfig writes this boot (it
+/// truncates the bootstrap file in place). kr64 path translation maps the
+/// guest path to `{rootfs}/linkerconfig/ld.config.txt` and the kernel
+/// resolves the relative link inside the rootfs. Stale regular files or
+/// old links are replaced idempotently; no-op when the tree has no
+/// `/linkerconfig/bootstrap` (non-AOSP / recovery rootfs).
+fn ensure_linkerconfig_ld_config_view(rootfs: &str) {
+    #[cfg(unix)]
+    {
+        let lc_dir = format!("{}/linkerconfig", rootfs);
+        let bootstrap = format!("{}/bootstrap", lc_dir);
+        if !Path::new(&lc_dir).is_dir() || !Path::new(&bootstrap).is_dir() {
+            return;
+        }
+        let link = format!("{}/ld.config.txt", lc_dir);
+        let want = "bootstrap/ld.config.txt";
+        let mut existed = false;
+        if let Ok(meta) = std::fs::symlink_metadata(&link) {
+            existed = true;
+            if meta.file_type().is_symlink() {
+                if let Ok(cur) = std::fs::read_link(&link) {
+                    if cur == Path::new(want) {
+                        return;
+                    }
+                }
+            }
+            if std::fs::remove_file(&link).is_err() {
+                // Unexpected directory at the link path — leave it alone.
+                return;
+            }
+        }
+        match symlink(want, &link) {
+            Ok(()) => info!(
+                "[KR64] 6-Z591b: linkerconfig bind view {} {}/ld.config.txt -> {} (guest /linkerconfig + /linkerconfig/bootstrap)",
+                if existed { "replaced" } else { "materialized" },
+                lc_dir,
+                want
+            ),
+            Err(e) => warning!(
+                "[KR64] 6-Z591b: failed to create {}/ld.config.txt -> {}: {}",
+                lc_dir,
+                want,
+                e
+            ),
+        }
+    }
+}
+
 /// 6-Z305t-42b: ensure the guest's /data/misc/keystore directory exists
 /// with real-Android semantics. #97 verbatim svclog: keystore(2695)
 /// FATALs "Check failed: chdir(argv[1]) != -1 chdir: /data/misc/keystore:
@@ -7480,6 +7551,11 @@ pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
     // ---------------------------------------------------------------
     flatten_apex_payloads(&cfg);
     normalize_linkerconfig_perms(&cfg.rootfs);
+    // 6-Z591b: expose init.rc early-init's `mount none /linkerconfig/bootstrap
+    // /linkerconfig bind rec` view (shlib-virtualized, never reaches the
+    // 6-Z305t-9 materializer) so the guest linker's default config path
+    // /linkerconfig/ld.config.txt resolves to the generated bootstrap config.
+    ensure_linkerconfig_ld_config_view(&cfg.rootfs);
     // 6-Z305t-42b: keystore2's chdir("/data/misc/keystore") ENOENTs when
     // the guest tree lacks the dir (#97 verbatim FATAL). Stage it with
     // real-Android semantics (0700, system:system best-effort) — the same

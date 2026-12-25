@@ -531,12 +531,15 @@ jobs:
                echo \"== /apex/\$n/apex_manifest.pb\"; \
                stat -c '%s bytes %N' \$r/apex/\$n/apex_manifest.pb 2>&1; \
              done; \
+             echo '== linkerconfig root'; ls -la \$r/linkerconfig 2>/dev/null | head -14; \
+             echo '== linkerconfig/ld.config.txt target'; readlink \$r/linkerconfig/ld.config.txt 2>&1; \
+             stat -c '%s bytes mode=%a %N' \$r/linkerconfig/bootstrap/ld.config.txt \$r/linkerconfig/default/ld.config.txt \$r/linkerconfig/ld.config.txt 2>&1; \
              echo '== linkerconfig/default'; ls -la \$r/linkerconfig/default 2>/dev/null | head -20; \
              echo '== default/ld.config.txt apex-namespace lines'; \
-             grep -aE '^\\[.*com\\.android|^dir\\..*apex|/apex/' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -60; \
-             echo '== default/ld.config.txt com.android count'; grep -ac 'com\\.android' \$r/linkerconfig/default/ld.config.txt 2>/dev/null; \
+             grep -aE '^\\[.*com[._]android|^dir\\..*apex|/apex/' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -60; \
+             echo '== default/ld.config.txt com[._]android count'; grep -acE 'com[._]android' \$r/linkerconfig/default/ld.config.txt 2>/dev/null; \
              echo '== default/ld.config.txt sections'; \
-             grep -aE '^(dir\\.|namespace\\.|\\[)' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -60" \
+             grep -aE '^(dir\\.|namespace\\.|\\[)' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -90" \
             > /tmp/ui-e2e-artifacts/apex-linkerconfig-forensics.txt 2>&1 || true
           # HOST redroid container diagnostics (kernel + container log) —
           # bench-side liveness context alongside the guest artifacts.

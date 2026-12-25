@@ -227,8 +227,15 @@ def main(art, out_path):
     apex_real_dir = bool(re.search(r"^d.*\bcom\.android\.runtime$", apex_fx, re.M))
     apex_symlink_dir = bool(re.search(r"^l.*\bcom\.android\.runtime\b", apex_fx, re.M))
     apex_info_list = bool(re.search(r"apex-info-list\.xml", apex_fx))
-    linkerconfig_apex_ns = bool(re.search(r"^\[[^\]]*com\.android\.", apex_fx, re.M))
+    # linkerconfig namespace sections are spelled with underscores
+    # ([com_android_i18n]); accept both spellings.
+    linkerconfig_apex_ns = bool(re.search(r"^\[[^\]]*com[._]android[._]", apex_fx, re.M))
+    apex_namespace_count = len(re.findall(r"^\[[^\]]*com[._]android[._]", apex_fx, re.M))
     linkerconfig_legacy_only = bool(re.search(r"^\[legacy\]", apex_fx, re.M)) and not linkerconfig_apex_ns
+    # 6-Z591b: /linkerconfig/ld.config.txt bind view (readlink output).
+    ld_config_view_symlink = bool(re.search(r"linkerconfig/ld\.config\.txt target\nbootstrap/ld\.config\.txt", apex_fx))
+    # Guest linker config actually used (not the "failed to find" fallback).
+    guest_linker_ld_config_missing = bool(re.search(r"failed to find generated linker configuration", guest_logcat))
     if apex_real_dir:
         hit("APEX_REAL_DIRS", r"com\.android\.runtime", apex_fx, "apex-forensics")
     if apex_symlink_dir:
@@ -236,9 +243,13 @@ def main(art, out_path):
     if apex_info_list:
         hit("APEX_INFO_LIST", r"apex-info-list\.xml", apex_fx, "apex-forensics")
     if linkerconfig_apex_ns:
-        hit("LINKERCONFIG_APEX_NAMESPACES", r"^\[[^\]]*com\.android\.", apex_fx, "apex-forensics")
+        hit("LINKERCONFIG_APEX_NAMESPACES", r"^\[[^\]]*com[._]android[._]", apex_fx, "apex-forensics")
     if linkerconfig_legacy_only:
         hit("LINKERCONFIG_LEGACY_ONLY", r"^\[legacy\]", apex_fx, "apex-forensics")
+    if ld_config_view_symlink:
+        hit("LD_CONFIG_VIEW_SYMLINK", r"linkerconfig/ld\.config\.txt target\nbootstrap/ld\.config\.txt", apex_fx, "apex-forensics")
+    if guest_linker_ld_config_missing:
+        hit("GUEST_LINKER_LD_CONFIG_MISSING", r"failed to find generated linker configuration", guest_logcat, "guest-logcat")
     # 3 PROPERTY_SERVICE — prop wire / property area evidence
     # (`__properties__` alone is NOT proof: kr64 logs "clean property area"
     # before init runs; require a created area file with a size or a real
@@ -375,7 +386,10 @@ def main(art, out_path):
             "symlink_com_android_runtime": apex_symlink_dir,
             "apex_info_list_present": apex_info_list,
             "linkerconfig_apex_namespaces": linkerconfig_apex_ns,
+            "linkerconfig_apex_namespace_count": apex_namespace_count,
             "linkerconfig_legacy_only": linkerconfig_legacy_only,
+            "ld_config_view_symlink": ld_config_view_symlink,
+            "guest_linker_ld_config_missing": guest_linker_ld_config_missing,
         },
         "post_mortem": post_mortem,
         "blockers_sample": blockers[:24],
