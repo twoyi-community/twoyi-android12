@@ -18905,6 +18905,20 @@ fn z305s_skip_exec_path(orig: &str) -> bool {
     orig == "/init" || orig.ends_with("/init")
 }
 
+/// 6-Z592: classify `path` from its ELF header: `Some(true)` = ELFCLASS32
+/// EM_ARM (a 32-bit guest executable that needs the /dev/arm32 preload
+/// chain), `Some(false)` = any other ELF, `None` = not readable/ELF.
+fn z592_file_is_arm32_elf(path: &str) -> Option<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"\x7fELF" {
+        return None;
+    }
+    Some(hdr[4] == 1 && u16::from_le_bytes([hdr[18], hdr[19]]) == 40)
+}
+
 /// 6-Z305s: PURE builder for the injected envp pointer array (64-bit
 /// ABIs only — aarch64 execve=221, x86_64 execve=59; the execve==11
 /// class keeps its proven recovery chains untouched).
@@ -22930,6 +22944,9 @@ pub fn run_ptrace_loop(
     // is a filesystem check — the file set is fixed at boot, so it is
     // resolved ONCE, lazily, on the first injecting execve.
     let mut z305s_chain_cache: Option<String> = None;
+    // 6-Z592: the arm32 LD_PRELOAD chain injected into ELF32 execve
+    // envps (staged under /dev/arm32 by kr64 parent).
+    let mut z305s_chain_cache_arm32: Option<String> = None;
     // Rolling log of the last N SIGSYS-intercepted syscall numbers.
     // Used on child exit to print "the last few syscalls seccomp
     // blocked" — this is the single most useful diagnostic when init
@@ -30727,6 +30744,16 @@ pub fn run_ptrace_loop(
                                         }
                                     }
                                 };
+                                // 6-Z592: ELF class of the exec TARGET (not the
+                                // 64-bit parent issuing execve) — decides whether
+                                // the 32-bit /dev/arm32 chain is injected below.
+                                let z592_target_is_arm32 = final_target
+                                    .as_deref()
+                                    .and_then(z592_file_is_arm32_elf)
+                                    .or_else(|| {
+                                        z592_file_is_arm32_elf(&translate_path(rootfs, &orig))
+                                    })
+                                    .unwrap_or(false);
                                 if let Some(c) = final_target {
                                     // ── 6-Z128/6-Z129: verified rewrite
                                     // with a SELF-CONTAINED scratch ──
@@ -30982,6 +31009,15 @@ pub fn run_ptrace_loop(
                                         std::sync::atomic::AtomicU64::new(0);
                                     static Z305S_FAIL: std::sync::atomic::AtomicU64 =
                                         std::sync::atomic::AtomicU64::new(0);
+                                    // 6-Z592: use the ELF32 chain only when the
+                                    // target really is ELF32 EM_ARM AND kr64's
+                                    // parent staged /dev/arm32/libtwoyi_loader_shlib.so.
+                                    let z592_arm32_ready = z592_target_is_arm32
+                                        && std::path::Path::new(&format!(
+                                            "{}/dev/arm32/libtwoyi_loader_shlib.so",
+                                            rootfs
+                                        ))
+                                        .exists();
                                     let envp_addr = get_syscall_arg(&regs, abi.reg_arg3);
                                     if envp_addr != 0 {
                                         // Bounded envp read (8-byte stride; the
@@ -31010,16 +31046,76 @@ pub fn run_ptrace_loop(
                                                             break;
                                                         }
                                                         Some(s) => {
-                                                            if s.starts_with("LD_PRELOAD=") {
-                                                                has_preload = true;
+                                                            // 6-Z592: keep a
+                                                            // matching chain;
+                                                            // drop a twoyi
+                                                            // chain of the WRONG
+                                                            // ELF class so the
+                                                            // injection below
+                                                            // replaces it.
+                                                            let keep = if s
+                                                                .starts_with("LD_PRELOAD=")
+                                                            {
+                                                                let val =
+                                                                    &s["LD_PRELOAD=".len()..];
+                                                                let is_twoyi_chain = val
+                                                                    .contains(
+                                                                        "/dev/libtwoyi_loader_shlib.so",
+                                                                    )
+                                                                    || val.contains(
+                                                                        "/dev/arm32/libtwoyi_loader_shlib.so",
+                                                                    );
+                                                                let matches = if z592_arm32_ready
+                                                                {
+                                                                    val.contains(
+                                                                        "/dev/arm32/libtwoyi_loader_shlib.so",
+                                                                    )
+                                                                } else {
+                                                                    val.contains(
+                                                                        "/dev/libtwoyi_loader_shlib.so",
+                                                                    ) && !val.contains("/dev/arm32/")
+                                                                };
+                                                                if matches || !is_twoyi_chain {
+                                                                    has_preload = true;
+                                                                    true
+                                                                } else {
+                                                                    false
+                                                                }
                                                             } else if s
                                                                 .starts_with("LD_LIBRARY_PATH=")
                                                             {
-                                                                has_ldlib = true;
+                                                                let val = &s
+                                                                    ["LD_LIBRARY_PATH=".len()..];
+                                                                let is_dev_chain = val == "/dev"
+                                                                    || val.starts_with("/dev:")
+                                                                    || val.starts_with(
+                                                                        "/dev/arm32",
+                                                                    );
+                                                                let matches = if z592_arm32_ready
+                                                                {
+                                                                    val == "/dev/arm32"
+                                                                        || val
+                                                                            .starts_with(
+                                                                                "/dev/arm32:",
+                                                                            )
+                                                                } else {
+                                                                    val == "/dev"
+                                                                        || val.starts_with("/dev:")
+                                                                };
+                                                                if !is_dev_chain || matches {
+                                                                    has_ldlib = true;
+                                                                    true
+                                                                } else {
+                                                                    false
+                                                                }
+                                                            } else {
+                                                                true
+                                                            };
+                                                            if keep {
+                                                                existing.push(w);
                                                             }
                                                         }
                                                     }
-                                                    existing.push(w);
                                                     cursor += 8;
                                                 }
                                             }
@@ -31031,20 +31127,32 @@ pub fn run_ptrace_loop(
                                                 // Lazy chain resolution (once per
                                                 // boot — the shim file set is
                                                 // fixed by the parent's staging).
-                                                if z305s_chain_cache.is_none() {
-                                                    let compat = std::path::Path::new(&format!(
-                                                        "{}/dev/libbionic_compat.so",
-                                                        rootfs
-                                                    ))
-                                                    .exists();
-                                                    z305s_chain_cache = Some(
-                                                        crate::aosp_tracer_injected_ld_preload(
-                                                            compat,
-                                                        ),
-                                                    );
-                                                }
-                                                let chain =
-                                                    z305s_chain_cache.clone().unwrap_or_default();
+                                                let chain = if z592_arm32_ready {
+                                                    if z305s_chain_cache_arm32.is_none() {
+                                                        z305s_chain_cache_arm32 = Some(
+                                                            crate::aosp_tracer_injected_ld_preload_arm32(
+                                                            ),
+                                                        );
+                                                    }
+                                                    z305s_chain_cache_arm32
+                                                        .clone()
+                                                        .unwrap_or_default()
+                                                } else {
+                                                    if z305s_chain_cache.is_none() {
+                                                        let compat =
+                                                            std::path::Path::new(&format!(
+                                                                "{}/dev/libbionic_compat.so",
+                                                                rootfs
+                                                            ))
+                                                            .exists();
+                                                        z305s_chain_cache = Some(
+                                                            crate::aosp_tracer_injected_ld_preload(
+                                                                compat,
+                                                            ),
+                                                        );
+                                                    }
+                                                    z305s_chain_cache.clone().unwrap_or_default()
+                                                };
                                                 // Fresh-scratch discipline (6-Z129):
                                                 // the sp-24KB window the 6-Z187
                                                 // argv rewrite already proves
@@ -31077,9 +31185,15 @@ pub fn run_ptrace_loop(
                                                     // feeds (see aosp_service_ld_library_path_for).
                                                     let ldlib_str = format!(
                                                         "LD_LIBRARY_PATH={}",
-                                                        crate::aosp_service_ld_library_path_for(
-                                                            &orig
-                                                        )
+                                                        if z592_arm32_ready {
+                                                            crate::aosp_service_ld_library_path_for_arm32(
+                                                                &orig,
+                                                            )
+                                                        } else {
+                                                            crate::aosp_service_ld_library_path_for(
+                                                                &orig,
+                                                            )
+                                                        }
                                                     );
                                                     // 6-Z305s-d: +1 slot for the
                                                     // TWOYI_SHLIB_NO_PROPS gate string.
@@ -31252,12 +31366,17 @@ pub fn run_ptrace_loop(
                                                                 );
                                                                 if n < 64 {
                                                                     log(&format!(
-                                                                        "6-Z305s: execve(\"{}\") pid={} envp {} entries + LD_PRELOAD{} injected (VERIFIED)",
+                                                                        "6-Z305s: execve(\"{}\") pid={} envp {} entries + LD_PRELOAD{}{} injected (VERIFIED)",
                                                                         orig,
                                                                         pid,
                                                                         existing.len(),
                                                                         if inj_ldlib {
                                                                             "+LD_LIBRARY_PATH"
+                                                                        } else {
+                                                                            ""
+                                                                        },
+                                                                        if z592_arm32_ready {
+                                                                            " [6-Z592 arm32 chain]"
                                                                         } else {
                                                                             ""
                                                                         }

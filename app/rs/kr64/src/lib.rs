@@ -1664,6 +1664,47 @@ fn find_and_read_hook_library(
     None
 }
 
+/// 6-Z592: silently read a 32-bit ARM hook library (`*_arm32.so`) and
+/// validate its ELF header (ELFCLASS32 + EM_ARM) before trusting it.
+///
+/// ROOT CAUSE (rn5, run 51488111194): every guest execve without an
+/// LD_PRELOAD gets the 64-bit chain injected (`/dev/libgetpid_hook.so:
+/// /dev/libtwrp_fb_hook.so:/dev/libtwoyi_loader_shlib.so`). ELF32 targets
+/// (`/system/bin/app_process32`, `/system/bin/mediaserver`, the vendor
+/// audio/cas/omx HALs) then fail in the 32-bit bionic linker with
+/// `library "/dev/libgetpid_hook.so" not found: needed by main
+/// executable`. zygote_secondary's exit triggers the rc `onrestart
+/// restart zygote`, which kills the healthy 64-bit zygote every
+/// generation — the 32-bit chain is therefore boot-critical for the
+/// zygote64_32 configuration.
+///
+/// The armeabi-v7a builds ship as APK assets (RomManager extracts them
+/// next to the 64-bit jniLibs in `{data_dir}/files/`); return None when
+/// absent so 64-bit-only builds keep the legacy behaviour.
+fn find_and_read_arm32_hook_library(cfg: &Config, lib_name: &str) -> Option<(String, Vec<u8>)> {
+    for p in hook_library_candidates(cfg, lib_name) {
+        let Ok(content) = std::fs::read(&p) else {
+            continue;
+        };
+        if content.len() < 20 || content[0..4] != *b"\x7fELF" {
+            continue;
+        }
+        // EI_CLASS must be ELFCLASS32 (1); e_machine at offset 18 is
+        // little-endian EM_ARM (40).
+        if content[4] != 1 || u16::from_le_bytes([content[18], content[19]]) != EM_ARM {
+            continue;
+        }
+        info!(
+            "[KR64] PARENT: 6-Z592: read arm32 hook {} ({} bytes) from {}",
+            lib_name,
+            content.len(),
+            p
+        );
+        return Some((p, content));
+    }
+    None
+}
+
 // ============================================================
 // 6-Z215: ELF-machine helpers + native-guest detection.
 // ============================================================
@@ -3314,6 +3355,37 @@ pub fn aosp_tracer_injected_ld_preload(compat_shim_staged: bool) -> String {
         format!("/dev/libbionic_compat.so:{}", base)
     } else {
         base.to_string()
+    }
+}
+
+/// 6-Z592: the LD_PRELOAD chain VALUE for ELF32 (armeabi-v7a) guest
+/// execs. Same order as the 64-bit chain (getpid hook first, fb hook
+/// before the shlib), resolved from the /dev/arm32 staging directory.
+pub const AOSP_LD_PRELOAD_ARM32_ENV: &str =
+    "LD_PRELOAD=/dev/arm32/libgetpid_hook.so:/dev/arm32/libtwrp_fb_hook.so:/dev/arm32/libtwoyi_loader_shlib.so";
+
+pub fn aosp_tracer_injected_ld_preload_arm32() -> String {
+    AOSP_LD_PRELOAD_ARM32_ENV
+        .trim_start_matches("LD_PRELOAD=")
+        .to_string()
+}
+
+/// 6-Z592: LD_LIBRARY_PATH for ELF32 execs — /dev/arm32 FIRST so the
+/// arm32 shlib's DT_NEEDED:libdl.so resolves to the 32-bit /dev/arm32/
+/// libdl.so (not the 64-bit /dev/libdl.so). Vendor-partition execs also
+/// get the 32-bit vendor lib dirs.
+pub const AOSP_SERVICE_LD_LIBRARY_PATH_ARM32: &str = "/dev/arm32";
+pub const AOSP_SERVICE_LD_LIBRARY_PATH_ARM32_VENDOR: &str =
+    "/dev/arm32:/vendor/lib:/vendor/lib/hw:/odm/lib:/odm/lib/hw:/product/lib:/system/lib";
+
+pub fn aosp_service_ld_library_path_for_arm32(orig_exec_path: &str) -> &'static str {
+    if orig_exec_path.starts_with("/vendor/")
+        || orig_exec_path.starts_with("/odm/")
+        || orig_exec_path.starts_with("/product/")
+    {
+        AOSP_SERVICE_LD_LIBRARY_PATH_ARM32_VENDOR
+    } else {
+        AOSP_SERVICE_LD_LIBRARY_PATH_ARM32
     }
 }
 
@@ -7370,6 +7442,26 @@ pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
         &guest_hook_lib_name("libtwrp_fb_hook.so", guest_is_64),
         "framebuffer virtualization disabled (recovery will crash in libminuitwrp.so gr_fb_width)",
     );
+    // 6-Z592: the same three hooks built for armeabi-v7a. Only loaded
+    // for 64-bit-primary system boots (the 32-bit primary chain above
+    // already selected the arm32 names via guest_hook_lib_name). Staged
+    // under /dev/arm32/ and injected into ELF32 guest execve envps by
+    // the ptrace tracer (see 6-Z592 in ptrace_emu.rs).
+    let arm32_hook_getpid = if guest_is_64 && !cfg.boot_recovery {
+        find_and_read_arm32_hook_library(&cfg, "libgetpid_hook_arm32.so")
+    } else {
+        None
+    };
+    let arm32_hook_loader = if guest_is_64 && !cfg.boot_recovery {
+        find_and_read_arm32_hook_library(&cfg, "libtwoyi_loader_shlib_arm32.so")
+    } else {
+        None
+    };
+    let arm32_hook_twrp_fb = if guest_is_64 {
+        find_and_read_arm32_hook_library(&cfg, "libtwrp_fb_hook_arm32.so")
+    } else {
+        None
+    };
 
     // ---------------------------------------------------------------
     // Step 3.7: extract the REAL libdl.so from the APEX ext4 image
@@ -7996,6 +8088,90 @@ pub fn run<I: IntoIterator<Item = String>>(args: I) -> i32 {
         //     overwrite) so restaging on every boot is safe.
         let fb_hook_dev_dst = format!("{}/libtwrp_fb_hook.so", dev_stage_dir);
         write_hook_library_to_dev("libtwrp_fb_hook.so", src, content, &fb_hook_dev_dst);
+    }
+
+    // ── 6-Z592: ELF32 (armeabi-v7a) hook set under /dev/arm32/ ──────
+    //
+    // 32-bit guest executables (app_process32, mediaserver, drmserver,
+    // vendor audio/cas/omx HALs) cannot load the 64-bit preload chain.
+    // Stage a separate directory holding the arm32 hooks under their
+    // canonical names PLUS a 32-bit real libdl.so (the arm32 shlib's
+    // DT_NEEDED:libdl.so), so the tracer can inject
+    // LD_PRELOAD=/dev/arm32/... + LD_LIBRARY_PATH=/dev/arm32 for ELF32
+    // targets only. The 64-bit /dev chain is untouched.
+    if arm32_hook_getpid.is_some() || arm32_hook_loader.is_some() {
+        let arm32_dev_dir = format!("{}/arm32", dev_stage_dir);
+        if let Err(e) = std::fs::create_dir_all(&arm32_dev_dir) {
+            warning!(
+                "[KR64] PARENT: 6-Z592: failed to create {}: {} — ELF32 execs keep the 64-bit chain",
+                arm32_dev_dir,
+                e
+            );
+        } else {
+            if let Some((src, content)) = &arm32_hook_getpid {
+                write_hook_library_to_dev(
+                    "libgetpid_hook.so",
+                    src,
+                    content,
+                    &format!("{}/libgetpid_hook.so", arm32_dev_dir),
+                );
+            }
+            if let Some((src, content)) = &arm32_hook_loader {
+                write_hook_library_to_dev(
+                    "libtwoyi_loader_shlib.so",
+                    src,
+                    content,
+                    &format!("{}/libtwoyi_loader_shlib.so", arm32_dev_dir),
+                );
+            }
+            if let Some((src, content)) = &arm32_hook_twrp_fb {
+                write_hook_library_to_dev(
+                    "libtwrp_fb_hook.so",
+                    src,
+                    content,
+                    &format!("{}/libtwrp_fb_hook.so", arm32_dev_dir),
+                );
+            }
+            // Real 32-bit libdl.so: the guest's own runtime APEX payload
+            // first (present in redroid12's flattened tree), then the
+            // guest /system/lib symlink (which resolves through the host
+            // /apex on the ladder), then the host /apex fallback.
+            let arm32_libdl_candidates = [
+                format!(
+                    "{}/system/apex/com.android.runtime/lib/bionic/libdl.so",
+                    rootfs_prefix
+                ),
+                format!("{}/system/lib/libdl.so", rootfs_prefix),
+                "/apex/com.android.runtime/lib/bionic/libdl.so".to_string(),
+            ];
+            let mut arm32_libdl_written = false;
+            for cand in &arm32_libdl_candidates {
+                let Ok(bytes) = std::fs::read(cand) else {
+                    continue;
+                };
+                if bytes.len() < 20
+                    || bytes[0..4] != *b"\x7fELF"
+                    || bytes[4] != 1
+                    || u16::from_le_bytes([bytes[18], bytes[19]]) != EM_ARM
+                {
+                    continue;
+                }
+                if write_hook_library_to_dev(
+                    "libdl.so",
+                    cand,
+                    &bytes,
+                    &format!("{}/libdl.so", arm32_dev_dir),
+                ) {
+                    arm32_libdl_written = true;
+                    break;
+                }
+            }
+            if !arm32_libdl_written {
+                warning!(
+                    "[KR64] PARENT: 6-Z592: no ELF32 libdl.so found for /dev/arm32 (arm32 shlib DT_NEEDED:libdl.so may fail to resolve)"
+                );
+            }
+        }
     }
 
     // ---------------------------------------------------------------
