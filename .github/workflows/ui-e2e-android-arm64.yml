@@ -366,47 +366,106 @@ jobs:
           mkdir -p /tmp/ui-e2e-artifacts
           cp /tmp/android11-rootfs/ROOTFS_MANIFEST.json /tmp/ui-e2e-artifacts/ROOTFS_MANIFEST.json || true
           sudo docker pull "redroid/redroid:$REDROID_TAG"
-          # 6-Z591c: the HOST redroid container occasionally never answers adb
-          # on a fresh runner (run 51721976251: pull OK, binderfs OK, container
-          # log only the usual sh tty warnings, sys.boot_completed never read
-          # within 240s; the same image/digest booted in 5s in run 51488111194).
-          # Retry once with a fresh container before failing the ladder.
+          # 6-Z591c/6-Z593: the HOST redroid container occasionally never answers
+          # adb on a fresh runner (runs 51721976251 westus3 and 51725550550
+          # southcentralus: pull OK, binderfs OK, container "Up", log only the
+          # usual sh tty warnings, sys.boot_completed never read; the same
+          # image/digest booted in 5s in run 51488111194 on westus).
+          #
+          # 6-Z593 changes:
+          #  - Detect boot INSIDE the container first (`docker exec redroid
+          #    getprop sys.boot_completed`), so a dead/hung adb server on the
+          #    host can no longer masquerade as "redroid did not boot".
+          #  - Wall-clock deadline (SECONDS) instead of counting only sleep, so
+          #    one attempt cannot silently stretch to 16+ minutes.
+          #  - Pre-start the adb server once, before the loop.
+          #  - Retry once: fresh data dir, plain `-d` (rn5 used -itd; the tty
+          #    is not needed for redroid boot) and full container diagnostics
+          #    saved to /tmp/ui-e2e-artifacts/redroid-launch-diag.txt.
+          dump_redroid_diag() {
+            local diag=/tmp/ui-e2e-artifacts/redroid-launch-diag.txt
+            {
+              echo "── redroid launch diagnostics (attempt $1, $(date -u +%FT%TZ)) ──"
+              echo "== df -h"; df -h / /tmp "$HOME" /var/lib/docker 2>&1 | head -12 || true
+              echo "== free -h"; free -h 2>&1 || true
+              echo "== docker ps -a"; sudo docker ps -a 2>&1 | head -10 || true
+              echo "== docker inspect"; sudo docker inspect -f 'status={{.State.Status}} running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} err={{.State.Error}} started={{.State.StartedAt}}' redroid 2>&1 || true
+              echo "== docker top"; timeout 15 sudo docker top redroid 2>&1 | head -20 || true
+              echo "== in-container getprop/ps"; timeout 15 sudo docker exec redroid /system/bin/sh -c 'getprop sys.boot_completed; getprop init.svc.zygote; getprop init.svc.surfaceflinger; getprop init.svc.adbd; ps -A 2>/dev/null | head -30' 2>&1 | head -45 || true
+              echo "== in-container logcat tail"; timeout 20 sudo docker exec redroid /system/bin/logcat -d -t 60 2>&1 | tail -60 || true
+              echo "== docker logs tail"; sudo docker logs redroid 2>&1 | tail -40 || true
+              echo "== listeners"; ss -ltnp 2>/dev/null | grep -E ':5555|:5037' || true
+              echo "== adb devices"; timeout 10 adb devices 2>&1 | head -10 || true
+              echo "== dmesg tail"; sudo dmesg -T 2>&1 | tail -25 || true
+            } | tee -a "$diag" || true
+          }
           launch_redroid() {
+            local attempt="$1"
+            local data_dir="$HOME/redroid-data"
+            if [ "$attempt" -gt 1 ]; then data_dir="$HOME/redroid-data-retry"; fi
             sudo docker rm -f redroid >/dev/null 2>&1 || true
-            adb disconnect localhost:5555 >/dev/null 2>&1 || true
-            sudo docker run -itd --rm --privileged \
-                --name redroid \
-                -v /dev/binderfs:/dev/binderfs:rw \
-                -v $HOME/redroid-data:/data \
-                -p 5555:5555 \
-                "redroid/redroid:$REDROID_TAG" \
-                androidboot.use_memfd=1 \
-                androidboot.redroid_gpu_mode=guest \
-                androidboot.redroid_width=720 androidboot.redroid_height=1600 \
-                androidboot.redroid_dpi=$REDROID_DPI
+            pkill -f 'docker logs -f redroid' 2>/dev/null || true
+            rm -rf "$data_dir"; mkdir -p "$data_dir"
+            timeout 10 adb kill-server >/dev/null 2>&1 || true
+            timeout 30 adb start-server >/dev/null 2>&1 || true
+            timeout 10 adb disconnect localhost:5555 >/dev/null 2>&1 || true
+            if [ "$attempt" -le 1 ]; then
+              sudo docker run -itd --rm --privileged \
+                  --name redroid \
+                  -v /dev/binderfs:/dev/binderfs:rw \
+                  -v "$data_dir:/data" \
+                  -p 5555:5555 \
+                  "redroid/redroid:$REDROID_TAG" \
+                  androidboot.use_memfd=1 \
+                  androidboot.redroid_gpu_mode=guest \
+                  androidboot.redroid_width=720 androidboot.redroid_height=1600 \
+                  androidboot.redroid_dpi=$REDROID_DPI
+            else
+              sudo docker run -d --rm --privileged \
+                  --name redroid \
+                  -v /dev/binderfs:/dev/binderfs:rw \
+                  -v "$data_dir:/data" \
+                  -p 5555:5555 \
+                  "redroid/redroid:$REDROID_TAG" \
+                  androidboot.use_memfd=1 \
+                  androidboot.redroid_gpu_mode=guest \
+                  androidboot.redroid_width=720 androidboot.redroid_height=1600 \
+                  androidboot.redroid_dpi=$REDROID_DPI
+            fi
             sudo docker logs -f redroid >> /tmp/ui-e2e-artifacts/redroid.log 2>&1 &
-            BOOT_TIMEOUT=240
-            WAITED=0
-            BOOTED=""
-            while [ "$WAITED" -lt "$BOOT_TIMEOUT" ]; do
-                timeout 15 adb connect localhost:5555 >/dev/null 2>&1 || true
-                BOOTED=$(timeout 20 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
-                if [ "$BOOTED" = "1" ]; then
-                    echo "  ✓ redroid booted after ${WAITED}s"
-                    return 0
+            local t0=$SECONDS
+            local inboot="" adb_boot="" adb_grace=0
+            while [ $((SECONDS - t0)) -lt 300 ]; do
+                inboot=$(timeout 12 sudo docker exec redroid /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+                if [ "$inboot" = "1" ]; then
+                    timeout 15 adb connect localhost:5555 >/dev/null 2>&1 || true
+                    adb_boot=$(timeout 20 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+                    if [ "$adb_boot" = "1" ]; then
+                        echo "  ✓ redroid booted after $((SECONDS - t0))s (in-container + adb)"
+                        return 0
+                    fi
+                    # Android is up in the container; give the host adb bridge a
+                    # short grace window, then fail with diagnostics (the old
+                    # loop would burn the full timeout here).
+                    adb_grace=$((adb_grace + 1))
+                    if [ "$adb_grace" -ge 5 ]; then
+                        echo "  ✗ redroid Android is UP in-container but host adb never answered (inboot=1 adb_boot='$adb_boot')"
+                        return 2
+                    fi
+                    sleep 4
+                    continue
                 fi
-                sleep 5; WAITED=$((WAITED+5))
+                sleep 4
             done
+            echo "  ✗ redroid did not reach sys.boot_completed=1 in 300s (in-container getprop='$inboot')"
             return 1
           }
-          if ! launch_redroid; then
-              echo "  ⚠ redroid HOST did not boot in ${BOOT_TIMEOUT}s — retrying once with a fresh container"
-              sudo docker logs redroid 2>&1 | tail -30 || true
-              sudo docker ps -a 2>&1 | head -10 || true
-              pkill -f 'docker logs -f redroid' 2>/dev/null || true
+          if ! launch_redroid 1; then
+              dump_redroid_diag 1
+              echo "  ⚠ redroid HOST did not boot in 300s — retrying once with a fresh container (-d, fresh data dir)"
               sleep 5
-              if ! launch_redroid; then
-                  sudo docker logs redroid 2>&1 | tail -100 || true
+              if ! launch_redroid 2; then
+                  dump_redroid_diag 2
                   exit 1
               fi
           fi
