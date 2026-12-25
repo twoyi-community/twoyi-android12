@@ -62,9 +62,9 @@ name: Android Boot Ladder (ARM64 via redroid on ubuntu-24.04-arm)
         required: false
         default: '300'
       redroid_tag:
-        description: 'redroid Docker image tag (arm64) — the HOST android inside which twoyi runs'
+        description: 'redroid Docker image tag (arm64) — the HOST android inside which twoyi runs. Default 12.0.0_64only-latest boots on every arm64 runner CPU (6-Z594); 12.0.0-latest hangs on CPUs without AArch32 EL0.'
         required: false
-        default: '12.0.0-latest'
+        default: '12.0.0_64only-latest'
       redroid_resolution:
         description: 'Native resolution for the redroid display as WxH'
         required: false
@@ -74,24 +74,24 @@ name: Android Boot Ladder (ARM64 via redroid on ubuntu-24.04-arm)
         required: false
         default: '320'
       rootfs_lineage:
-        description: 'Rootfs provenance mode: redroid12 (guest rootfs extracted from redroid/redroid:12.0.0-latest arm64) or android11-sdk (legacy pure-stock Android 11 SDK rootfs)'
+        description: 'Rootfs provenance mode: redroid12 (guest rootfs extracted from redroid/redroid:12.0.0-latest arm64, 32+64), redroid12-64 (extracted from redroid/redroid:12.0.0_64only-latest arm64, 64-bit only) or android11-sdk (legacy pure-stock Android 11 SDK rootfs)'
         required: false
-        default: 'redroid12'
+        default: 'redroid12-64'
       rootfs_release_tag:
         description: 'Release tag holding the vendored rootfs'
         required: false
-        default: 'android12-aosp-arm64-redroid12-r1'
+        default: 'android12-aosp-arm64-redroid12-64-r1'
       rootfs_asset_name:
         description: 'Asset name of the vendored rootfs tar.gz'
         required: false
-        default: 'twoyi-android12-aosp-arm64-redroid12-r1.tar.gz'
+        default: 'twoyi-android12-aosp-arm64-redroid12-64-r1.tar.gz'
       expect_rung:
         description: 'Minimum ladder rung the run must reach for the job to exit 0 (0 = never fail on the ladder; diagnostic mode). Rungs: 1 ROOTFS_READY, 2 INIT, 3 PROPS, 4 DAEMONS, 5 ZYGOTE, 6 SYSTEM_SERVER, 7 SURFACEFLINGER, 8 SYSTEMUI, 9 BOOT_COMPLETED'
         required: false
         default: '0'
 
 concurrency:
-  group: ui-e2e-android-arm64-${{ github.ref }}-${{ github.event.inputs.rootfs_release_tag || 'android12-aosp-arm64-redroid12-r1' }}
+  group: ui-e2e-android-arm64-${{ github.ref }}-${{ github.event.inputs.rootfs_release_tag || 'android12-aosp-arm64-redroid12-64-r1' }}
   cancel-in-progress: true
 
 env:
@@ -103,6 +103,15 @@ env:
   # The redroid12 rootfs lineage is verified against this digest + the
   # manifest's tarball_sha256.
   REDROID12_IMAGE_DIGEST: sha256:d3fb6daeaed9a7c98b05d649ed925ad9c6f45f578d1fd8c386951595d53778b2
+  # Pinned linux/arm64 manifest digest of redroid/redroid:12.0.0_64only-latest
+  # (queried with `crane digest --platform linux/arm64` on 2026-12-25; index
+  # digest sha256:a6c464bbedcf1dcb67dbf91f329fbb19bee5b50631f0ca6bda6ed7c41b0e64e2).
+  # 6-Z594 (rn10 decode): GitHub arm64 runners are a mixed fleet — some CPUs
+  # (Neoverse N2 / Cobalt 100) cannot execute AArch32 ELF at all (host redroid
+  # 12.0.0-latest: mediaserver -> ENOEXEC, zygote_secondary onrestart kills the
+  # 64-bit zygote in a loop, sys.boot_completed never sets). The 64only image
+  # has ro.zygote=zygote64, so it boots on every runner CPU.
+  REDROID12_64_IMAGE_DIGEST: sha256:3c7f9450188226bf8042c0159b9b38abe2106f1ceb0dfa45fae1cbc6409cd9bb
   TWOYI_PACKAGE: io.twoyi.debug
 
 jobs:
@@ -235,6 +244,9 @@ jobs:
               echo "  ✗ Runner is $(uname -m), expected aarch64. ubuntu-24.04-arm required."
               exit 1
           fi
+          echo "── Runner CPU (6-Z594: AArch32 EL0 support varies across the runner fleet) ──"
+          (lscpu 2>/dev/null | grep -iE 'Model name|Vendor ID|Architecture|CPU\(s\)|Flags' | head -8) || true
+          grep -m1 -E 'CPU implementer|CPU part' /proc/cpuinfo || true
           echo "── Provision 6 GB swap (rn310/311/312 decode) ──"
           # The boot now reaches the SF/RenderEngine era (SwiftShader/ANGLE
           # GL + the zygote preloads) — the deepest guest work yet — and the
@@ -292,9 +304,9 @@ jobs:
       - name: Download vendored rootfs (release asset)
         env:
           GH_TOKEN: ${{ github.token }}
-          LINEAGE: ${{ github.event.inputs.rootfs_lineage || 'redroid12' }}
-          RELEASE_TAG: ${{ github.event.inputs.rootfs_release_tag || 'android12-aosp-arm64-redroid12-r1' }}
-          ASSET_NAME: ${{ github.event.inputs.rootfs_asset_name || 'twoyi-android12-aosp-arm64-redroid12-r1.tar.gz' }}
+          LINEAGE: ${{ github.event.inputs.rootfs_lineage || 'redroid12-64' }}
+          RELEASE_TAG: ${{ github.event.inputs.rootfs_release_tag || 'android12-aosp-arm64-redroid12-64-r1' }}
+          ASSET_NAME: ${{ github.event.inputs.rootfs_asset_name || 'twoyi-android12-aosp-arm64-redroid12-64-r1.tar.gz' }}
         run: |
           set -e
           mkdir -p /tmp/android11-rootfs
@@ -323,10 +335,22 @@ jobs:
                   exit 1
               fi
               echo "  ✓ provenance verified: built from OFFICIAL arm64-v8a-30_r02.zip ($ZSHA)"
-          elif [ "$LINEAGE" = "redroid12" ]; then
+          elif [ "$LINEAGE" = "redroid12" ] || [ "$LINEAGE" = "redroid12-64" ]; then
+              if [ "$LINEAGE" = "redroid12-64" ]; then
+                  EXPECT_DIGEST="$REDROID12_64_IMAGE_DIGEST"
+                  EXPECT_IMAGE="redroid/redroid:12.0.0_64only-latest"
+              else
+                  EXPECT_DIGEST="$REDROID12_IMAGE_DIGEST"
+                  EXPECT_IMAGE="redroid/redroid:12.0.0-latest"
+              fi
               IMG_DIGEST=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['redroid_image_digest'])")
-              if [ "$IMG_DIGEST" != "$REDROID12_IMAGE_DIGEST" ]; then
-                  echo "✗ rootfs provenance mismatch: manifest redroid_image_digest=$IMG_DIGEST expected=$REDROID12_IMAGE_DIGEST"
+              if [ "$IMG_DIGEST" != "$EXPECT_DIGEST" ]; then
+                  echo "✗ rootfs provenance mismatch (lineage=$LINEAGE): manifest redroid_image_digest=$IMG_DIGEST expected=$EXPECT_DIGEST"
+                  exit 1
+              fi
+              MAN_LINEAGE=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json')).get('lineage',''))")
+              if [ "$MAN_LINEAGE" != "$LINEAGE" ]; then
+                  echo "✗ rootfs manifest lineage mismatch: manifest=$MAN_LINEAGE requested=$LINEAGE"
                   exit 1
               fi
               TARSHA=$(python3 -c "import json; print(json.load(open('ROOTFS_MANIFEST.json'))['tarball_sha256'])")
@@ -335,9 +359,9 @@ jobs:
                   echo "✗ rootfs asset sha256 mismatch: manifest=$TARSHA actual=$ACTUAL"
                   exit 1
               fi
-              echo "  ✓ provenance verified: extracted from redroid/redroid:12.0.0-latest@$IMG_DIGEST (asset sha256=$ACTUAL)"
+              echo "  ✓ provenance verified: extracted from $EXPECT_IMAGE@$IMG_DIGEST (asset sha256=$ACTUAL)"
           else
-              echo "✗ unknown rootfs_lineage '$LINEAGE' (expected android11-sdk or redroid12)"
+              echo "✗ unknown rootfs_lineage '$LINEAGE' (expected android11-sdk, redroid12 or redroid12-64)"
               exit 1
           fi
           # binary sanity gate: must be a real gzip stream
@@ -358,7 +382,7 @@ jobs:
 
       - name: Pull + launch redroid
         env:
-          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '12.0.0-latest' }}
+          REDROID_TAG: ${{ github.event.inputs.redroid_tag || '12.0.0_64only-latest' }}
           REDROID_RESOLUTION: ${{ github.event.inputs.redroid_resolution || '720x1600' }}
           REDROID_DPI: ${{ github.event.inputs.redroid_dpi || '320' }}
         run: |
@@ -391,12 +415,15 @@ jobs:
               echo "== docker ps -a"; sudo docker ps -a 2>&1 | head -10 || true
               echo "== docker inspect"; sudo docker inspect -f 'status={{.State.Status}} running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} err={{.State.Error}} started={{.State.StartedAt}}' redroid 2>&1 || true
               echo "== docker top"; timeout 15 sudo docker top redroid 2>&1 | head -20 || true
-              echo "== in-container getprop/ps"; timeout 15 sudo docker exec redroid /system/bin/sh -c 'getprop sys.boot_completed; getprop init.svc.zygote; getprop init.svc.surfaceflinger; getprop init.svc.adbd; ps -A 2>/dev/null | head -30' 2>&1 | head -45 || true
+              echo "== in-container getprop/ps"; timeout 15 sudo docker exec redroid /system/bin/sh -c 'echo "sys.boot_completed=$(getprop sys.boot_completed)"; echo "ro.zygote=$(getprop ro.zygote)"; for s in zygote zygote_secondary surfaceflinger adbd netd media; do echo "init.svc.$s=$(getprop init.svc.$s)"; done; ps -A 2>/dev/null | head -40' 2>&1 | head -60 || true
               echo "== in-container logcat tail"; timeout 20 sudo docker exec redroid /system/bin/logcat -d -t 60 2>&1 | tail -60 || true
+              echo "== in-container crash buffer"; timeout 20 sudo docker exec redroid /system/bin/logcat -b crash -d -t 80 2>&1 | tail -80 || true
+              echo "== in-container zygote/app_process logcat"; timeout 20 sudo docker exec redroid /system/bin/logcat -d -t 800 2>&1 | grep -aiE 'zygote|app_process|AndroidRuntime|FATAL|system_server|bootanim|Exec format' | tail -60 || true
               echo "== docker logs tail"; sudo docker logs redroid 2>&1 | tail -40 || true
               echo "== listeners"; ss -ltnp 2>/dev/null | grep -E ':5555|:5037' || true
               echo "== adb devices"; timeout 10 adb devices 2>&1 | head -10 || true
               echo "== dmesg tail"; sudo dmesg -T 2>&1 | tail -25 || true
+              echo "== dmesg zygote/exec-format"; sudo dmesg -T 2>&1 | grep -aiE 'zygote|app_process|exec format|system_server' | tail -40 || true
             } | tee -a "$diag" || true
           }
           launch_redroid() {

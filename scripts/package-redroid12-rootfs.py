@@ -137,6 +137,8 @@ def main():
     ap.add_argument("--asset-name", default="twoyi-android12-aosp-arm64-redroid12-r1.tar.gz")
     ap.add_argument("--image-digest", required=True, help="linux/arm64 manifest digest of redroid image")
     ap.add_argument("--image-ref", default="redroid/redroid:12.0.0-latest")
+    ap.add_argument("--lineage", default="redroid12",
+                    help="manifest lineage tag (redroid12 for 32+64, redroid12-64 for 64-bit-only)")
     ap.add_argument("--compresslevel", type=int, default=6)
     args = ap.parse_args()
 
@@ -182,7 +184,7 @@ def main():
     size = os.path.getsize(out_path)
     manifest = {
         "role": "Android 12 arm64 AOSP guest rootfs for twoyi kr64 (extracted from redroid image)",
-        "lineage": "redroid12",
+        "lineage": args.lineage,
         "redroid_image": args.image_ref,
         "redroid_image_digest": args.image_digest,
         "fingerprint": fp,
@@ -194,7 +196,7 @@ def main():
         "tarball": args.asset_name,
         "tarball_sha256": tsha,
         "tarball_bytes": size,
-        "note": "Extracted from the redroid/redroid:12.0.0-latest linux/arm64 container filesystem; absolute symlinks rewritten guest-relative; modes normalized; packed tar.gz.",
+        "note": "Extracted from the %s linux/arm64 container filesystem; absolute symlinks rewritten guest-relative; modes normalized; packed tar.gz." % args.image_ref,
     }
     mpath = os.path.join(out_dir, "ROOTFS_MANIFEST.json")
     with open(mpath, "w") as f:
