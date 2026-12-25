@@ -6573,15 +6573,31 @@ fn normalize_linkerconfig_perms(rootfs: &str) {
 /// truncates the bootstrap file in place). kr64 path translation maps the
 /// guest path to `{rootfs}/linkerconfig/ld.config.txt` and the kernel
 /// resolves the relative link inside the rootfs. Stale regular files or
-/// old links are replaced idempotently; no-op when the tree has no
-/// `/linkerconfig/bootstrap` (non-AOSP / recovery rootfs).
+/// old links are replaced idempotently.
+///
+/// The redroid12 rootfs ships `linkerconfig/` EMPTY: the `bootstrap/` and
+/// `default/` subdirs are created by init.rc early-init's `mkdir` builtins
+/// at ~+500ms, i.e. AFTER boot prep. That is fine for the symlink itself
+/// (the target need not exist yet): boot prep creates the dangling
+/// `ld.config.txt -> bootstrap/ld.config.txt` link and init.rc early-init
+/// then creates `bootstrap/` and runs `linkerconfig --target
+/// /linkerconfig/bootstrap`, whose `bootstrap/ld.config.txt` write makes
+/// the link live for every later guest exec. Gated on the presence of the
+/// AOSP 12 `system/bin/bootstrap/linkerconfig` binary so older rootfs
+/// (Android 8.1/11, static /system/etc/ld.config.txt) are left untouched.
 fn ensure_linkerconfig_ld_config_view(rootfs: &str) {
     #[cfg(unix)]
     {
         let lc_dir = format!("{}/linkerconfig", rootfs);
-        let bootstrap = format!("{}/bootstrap", lc_dir);
-        if !Path::new(&lc_dir).is_dir() || !Path::new(&bootstrap).is_dir() {
+        let lc_bin = format!("{}/system/bin/bootstrap/linkerconfig", rootfs);
+        if !Path::new(&lc_bin).exists() {
             return;
+        }
+        if !Path::new(&lc_dir).is_dir() {
+            if let Err(e) = std::fs::create_dir_all(&lc_dir) {
+                warning!("[KR64] 6-Z591b: failed to create {}: {}", lc_dir, e);
+                return;
+            }
         }
         let link = format!("{}/ld.config.txt", lc_dir);
         let want = "bootstrap/ld.config.txt";
