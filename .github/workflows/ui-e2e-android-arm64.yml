@@ -366,26 +366,50 @@ jobs:
           mkdir -p /tmp/ui-e2e-artifacts
           cp /tmp/android11-rootfs/ROOTFS_MANIFEST.json /tmp/ui-e2e-artifacts/ROOTFS_MANIFEST.json || true
           sudo docker pull "redroid/redroid:$REDROID_TAG"
-          sudo docker run -itd --rm --privileged \
-              --name redroid \
-              -v /dev/binderfs:/dev/binderfs:rw \
-              -v $HOME/redroid-data:/data \
-              -p 5555:5555 \
-              "redroid/redroid:$REDROID_TAG" \
-              androidboot.use_memfd=1 \
-              androidboot.redroid_gpu_mode=guest \
-              androidboot.redroid_width=720 androidboot.redroid_height=1600 \
-              androidboot.redroid_dpi=$REDROID_DPI
-          sudo docker logs -f redroid > /tmp/ui-e2e-artifacts/redroid.log 2>&1 &
-          BOOT_TIMEOUT=240
-          WAITED=0
-          while [ "$WAITED" -lt "$BOOT_TIMEOUT" ]; do
-              timeout 15 adb connect localhost:5555 >/dev/null 2>&1 || true
-              BOOTED=$(timeout 20 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
-              [ "$BOOTED" = "1" ] && { echo "  ✓ redroid booted after ${WAITED}s"; break; }
-              sleep 5; WAITED=$((WAITED+5))
-          done
-          [ "$BOOTED" = "1" ] || { sudo docker logs redroid | tail -100; exit 1; }
+          # 6-Z591c: the HOST redroid container occasionally never answers adb
+          # on a fresh runner (run 51721976251: pull OK, binderfs OK, container
+          # log only the usual sh tty warnings, sys.boot_completed never read
+          # within 240s; the same image/digest booted in 5s in run 51488111194).
+          # Retry once with a fresh container before failing the ladder.
+          launch_redroid() {
+            sudo docker rm -f redroid >/dev/null 2>&1 || true
+            adb disconnect localhost:5555 >/dev/null 2>&1 || true
+            sudo docker run -itd --rm --privileged \
+                --name redroid \
+                -v /dev/binderfs:/dev/binderfs:rw \
+                -v $HOME/redroid-data:/data \
+                -p 5555:5555 \
+                "redroid/redroid:$REDROID_TAG" \
+                androidboot.use_memfd=1 \
+                androidboot.redroid_gpu_mode=guest \
+                androidboot.redroid_width=720 androidboot.redroid_height=1600 \
+                androidboot.redroid_dpi=$REDROID_DPI
+            sudo docker logs -f redroid >> /tmp/ui-e2e-artifacts/redroid.log 2>&1 &
+            BOOT_TIMEOUT=240
+            WAITED=0
+            BOOTED=""
+            while [ "$WAITED" -lt "$BOOT_TIMEOUT" ]; do
+                timeout 15 adb connect localhost:5555 >/dev/null 2>&1 || true
+                BOOTED=$(timeout 20 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+                if [ "$BOOTED" = "1" ]; then
+                    echo "  ✓ redroid booted after ${WAITED}s"
+                    return 0
+                fi
+                sleep 5; WAITED=$((WAITED+5))
+            done
+            return 1
+          }
+          if ! launch_redroid; then
+              echo "  ⚠ redroid HOST did not boot in ${BOOT_TIMEOUT}s — retrying once with a fresh container"
+              sudo docker logs redroid 2>&1 | tail -30 || true
+              sudo docker ps -a 2>&1 | head -10 || true
+              pkill -f 'docker logs -f redroid' 2>/dev/null || true
+              sleep 5
+              if ! launch_redroid; then
+                  sudo docker logs redroid 2>&1 | tail -100 || true
+                  exit 1
+              fi
+          fi
           ABI=$(timeout 20 adb -s localhost:5555 shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r' || true)
           [ "$ABI" = "arm64-v8a" ] || { echo "✗ ABI $ABI"; exit 1; }
           echo "  ✓ redroid arm64-v8a ready (the twoyi HOST)"
