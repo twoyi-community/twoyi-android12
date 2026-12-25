@@ -446,9 +446,15 @@ jobs:
                     fi
                     # Android is up in the container; give the host adb bridge a
                     # short grace window, then fail with diagnostics (the old
-                    # loop would burn the full timeout here).
+                    # loop would burn the full timeout here). Halfway through,
+                    # restart the host adb server once in case it wedged.
                     adb_grace=$((adb_grace + 1))
-                    if [ "$adb_grace" -ge 5 ]; then
+                    if [ "$adb_grace" -eq 3 ]; then
+                        timeout 10 adb kill-server >/dev/null 2>&1 || true
+                        timeout 30 adb start-server >/dev/null 2>&1 || true
+                        timeout 15 adb connect localhost:5555 >/dev/null 2>&1 || true
+                    fi
+                    if [ "$adb_grace" -ge 6 ]; then
                         echo "  ✗ redroid Android is UP in-container but host adb never answered (inboot=1 adb_boot='$adb_boot')"
                         return 2
                     fi
