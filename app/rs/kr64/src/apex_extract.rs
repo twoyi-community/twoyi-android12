@@ -658,42 +658,123 @@ pub fn apex_manifest_name(apex_path: &str) -> Option<String> {
     parse_apex_manifest_name(&pb)
 }
 
-/// 6-Z590: read the field-1 `name` from an already-flattened APEX directory's
-/// `apex_manifest.pb` (redroid 12 /system/apex/<name>/ layout). Returns None if
-/// the file is missing or not a valid manifest.
-pub fn flattened_apex_manifest_name(apex_dir: &str) -> Option<String> {
+/// 6-Z591: the subset of `apex_manifest.proto` (AOSP 12
+/// `proto/apex_manifest.proto`) that the flattened-APEX boot prep needs:
+/// `name` (field 1), `version` (field 2, int64) and `versionName` (field 5).
+/// The rest of the message (hooks, native-lib lists, jniLibs, ...) is
+/// skipped by wire type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApexManifestInfo {
+    pub name: String,
+    pub version_code: i64,
+    pub version_name: String,
+}
+
+/// 6-Z590/6-Z591: read the manifest of an already-flattened APEX directory
+/// (redroid 12 `/system/apex/<name>/apex_manifest.pb` layout). Returns None
+/// if the file is missing or not a valid manifest.
+pub fn flattened_apex_manifest(apex_dir: &str) -> Option<ApexManifestInfo> {
     let pb = std::fs::read(format!("{}/apex_manifest.pb", apex_dir)).ok()?;
-    parse_apex_manifest_name(&pb)
+    parse_apex_manifest(&pb)
+}
+
+/// 6-Z590: read just the field-1 `name` of an already-flattened APEX
+/// directory's manifest.
+pub fn flattened_apex_manifest_name(apex_dir: &str) -> Option<String> {
+    flattened_apex_manifest(apex_dir).map(|m| m.name)
+}
+
+/// Read one protobuf varint at `*idx`, advancing it. Returns None on
+/// truncation or an over-long encoding.
+fn read_pb_varint(pb: &[u8], idx: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *pb.get(*idx)?;
+        *idx += 1;
+        val |= ((b & 0x7F) as u64).checked_shl(shift)?;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        if shift >= 63 {
+            return None;
+        }
+        shift += 7;
+    }
+}
+
+/// 6-Z591: parse an `apex_manifest.pb` byte string by wire type. Field 1
+/// (name, length-delimited, UTF-8, printable graphic chars) is required;
+/// field 2 (version, varint int64) defaults to 0; field 5 (versionName,
+/// length-delimited) defaults to "". Unknown fields of wire types 0/1/2/5
+/// are skipped; any malformed/truncated field fails the whole parse.
+pub fn parse_apex_manifest(pb: &[u8]) -> Option<ApexManifestInfo> {
+    if pb.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut name: Option<String> = None;
+    let mut version_code = 0i64;
+    let mut version_name = String::new();
+    while idx < pb.len() {
+        let tag = read_pb_varint(pb, &mut idx)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        if field == 0 {
+            return None;
+        }
+        match wire {
+            0 => {
+                let v = read_pb_varint(pb, &mut idx)?;
+                if field == 2 {
+                    version_code = v as i64;
+                }
+            }
+            1 => {
+                if idx + 8 > pb.len() {
+                    return None;
+                }
+                idx += 8;
+            }
+            2 => {
+                let len = read_pb_varint(pb, &mut idx)? as usize;
+                let end = idx.checked_add(len)?;
+                if end > pb.len() {
+                    return None;
+                }
+                let bytes = &pb[idx..end];
+                idx = end;
+                match field {
+                    1 => {
+                        let s = std::str::from_utf8(bytes).ok()?;
+                        if s.is_empty() || !s.chars().all(|c| c.is_ascii_graphic()) {
+                            return None;
+                        }
+                        name = Some(s.to_string());
+                    }
+                    5 => version_name = String::from_utf8_lossy(bytes).into_owned(),
+                    _ => {}
+                }
+            }
+            5 => {
+                if idx + 4 > pb.len() {
+                    return None;
+                }
+                idx += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(ApexManifestInfo {
+        name: name?,
+        version_code,
+        version_name,
+    })
 }
 
 /// Parse the field-1 name out of an apex_manifest.pb byte string.
 fn parse_apex_manifest_name(pb: &[u8]) -> Option<String> {
-    if pb.first() != Some(&0x0A) {
-        return None;
-    }
-    let mut idx = 1usize;
-    let mut len = 0usize;
-    let mut shift = 0u32;
-    loop {
-        let b = *pb.get(idx)?;
-        idx += 1;
-        len |= ((b & 0x7F) as usize) << shift;
-        if b & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
-            return None;
-        }
-    }
-    if len == 0 || idx + len > pb.len() {
-        return None;
-    }
-    let name = std::str::from_utf8(&pb[idx..idx + len]).ok()?;
-    if !name.chars().all(|c| c.is_ascii_graphic()) {
-        return None;
-    }
-    Some(name.to_string())
+    parse_apex_manifest(pb).map(|m| m.name)
 }
 
 /// Loopback-mounts the ext4 image at `ext4_path` (a regular file) and
@@ -2562,6 +2643,26 @@ mod tests {
             parse_apex_manifest_name(&[0x0A, 0x03, b'a', 0x01, b'b']),
             None
         );
+    }
+
+    #[test]
+    fn z591_parse_apex_manifest_fields() {
+        let name = b"com.android.vndk.v31";
+        let mut pb = vec![0x0Au8, name.len() as u8];
+        pb.extend_from_slice(name);
+        pb.extend_from_slice(&[0x10, 0xAC, 0x02]); // field 2 version = 300
+        pb.extend_from_slice(&[0x2A, 0x02, b'v', b'1']); // field 5 versionName = "v1"
+        pb.extend_from_slice(&[0x3A, 0x03, b'f', b'o', b'o']); // field 7 unknown
+        pb.extend_from_slice(&[0x42, 0x02, b'b', b'a']); // field 8 unknown
+        let m = parse_apex_manifest(&pb).unwrap();
+        assert_eq!(m.name, "com.android.vndk.v31");
+        assert_eq!(m.version_code, 300);
+        assert_eq!(m.version_name, "v1");
+        // Truncated unknown length-delimited field → None.
+        assert_eq!(parse_apex_manifest(&[0x3A, 0x10, b'x']), None);
+        // Name-only manifest defaults version/versionName.
+        let m = parse_apex_manifest(&[0x0A, 0x03, b'f', b'o', b'o']).unwrap();
+        assert_eq!((m.version_code, m.version_name.as_str()), (0, ""));
     }
 
     // ========================================================================

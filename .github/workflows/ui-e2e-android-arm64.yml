@@ -516,19 +516,27 @@ jobs:
           sudo dmesg -T 2>/dev/null | grep -iE 'oom|out of memory|killed process|memory cgroup' \
             > /tmp/ui-e2e-artifacts/runner-dmesg-oom.txt 2>&1 || true
 
-          # ── 6-Z590: guest-rootfs APEX exposure + linkerconfig state ──
-          # Verifies the flattened-APEX-layout mapping ({rootfs}/apex/<name>
-          # -> ../system/apex/<name>) and whether linkerconfig wrote the
-          # default ld.config.txt with the real apex namespaces.
+          # ── 6-Z590/6-Z591: guest-rootfs APEX exposure + linkerconfig state ──
+          # Verifies the flattened-APEX-layout mapping ({rootfs}/apex/<manifest>
+          # is a REAL dir with per-child relative symlinks, 6-Z591), what
+          # wrote/seeded apex-info-list.xml (stat + head), and whether
+          # linkerconfig wrote the default ld.config.txt with real apex
+          # namespaces (not the legacy-only fallback).
           timeout 30 sudo docker exec redroid sh -c \
             "r=/data/user/0/io.twoyi.debug/profiles/default/rootfs; \
              echo '== rootfs/apex'; ls -la \$r/apex 2>/dev/null | head -40; \
-             for n in com.android.runtime com.android.art com.android.conscrypt; do \
+             echo '== rootfs/apex/com.android.runtime (entries)'; ls -la \$r/apex/com.android.runtime 2>/dev/null | head -24; \
+             echo '== apex-info-list.xml'; stat -c '%s bytes mode=%a %N' \$r/apex/apex-info-list.xml 2>&1; head -c 2500 \$r/apex/apex-info-list.xml 2>&1; echo; \
+             for n in com.android.runtime com.android.art com.android.conscrypt com.android.vndk.v31; do \
                echo \"== /apex/\$n/apex_manifest.pb\"; \
                stat -c '%s bytes %N' \$r/apex/\$n/apex_manifest.pb 2>&1; \
              done; \
              echo '== linkerconfig/default'; ls -la \$r/linkerconfig/default 2>/dev/null | head -20; \
-             grep -aE '^(dir\.|namespace\.|\\[)' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -80" \
+             echo '== default/ld.config.txt apex-namespace lines'; \
+             grep -aE '^\\[.*com\\.android|^dir\\..*apex|/apex/' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -60; \
+             echo '== default/ld.config.txt com.android count'; grep -ac 'com\\.android' \$r/linkerconfig/default/ld.config.txt 2>/dev/null; \
+             echo '== default/ld.config.txt sections'; \
+             grep -aE '^(dir\\.|namespace\\.|\\[)' \$r/linkerconfig/default/ld.config.txt 2>/dev/null | head -60" \
             > /tmp/ui-e2e-artifacts/apex-linkerconfig-forensics.txt 2>&1 || true
           # HOST redroid container diagnostics (kernel + container log) —
           # bench-side liveness context alongside the guest artifacts.

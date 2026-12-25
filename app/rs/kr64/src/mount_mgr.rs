@@ -600,6 +600,11 @@ pub fn setup_mounts(cfg: &MountConfig) -> IoResult<()> {
                     continue;
                 }
                 let staged_path = format!("{}/apex.twoyi/{}", cfg.rootfs, name);
+                // 6-Z591: apex.twoyi now also carries apex-info-list.xml —
+                // only directories are apex trees to bind over /apex/<name>.
+                if !Path::new(&staged_path).is_dir() {
+                    continue;
+                }
                 let apex_name_dst = format!("{}/apex/{}", cfg.rootfs, name);
                 let _ = std::fs::create_dir_all(&apex_name_dst);
                 match mount(&staged_path, &apex_name_dst, "", MS_BIND, None) {

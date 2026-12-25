@@ -5813,24 +5813,21 @@ fn flatten_apex_payloads(cfg: &Config) {
             }
         }
     }
-    // 6-Z590: flattened-APEX-layout rootfs support (redroid 12).
+    // 6-Z590/6-Z591: flattened-APEX-layout rootfs support (redroid 12).
     // redroid 12 ships the APEXes ALREADY flattened as directories under
     // /system/apex/<name>/{apex_manifest.pb,bin,lib64,...} — there are no
-    // *.apex ZIP payloads for the loop above to extract. But Android's
-    // guest-visible flattened-APEX device layout is /apex/<name>/**, and
-    // every /system/bin symlink + linkerconfig + linker namespace points
-    // there. With {rootfs}/apex empty, linkerconfig's libapexutil failed
-    // to read all 21 /apex/<apex>/apex_manifest.pb files (run
-    // 51254911249 kmsg lines 506-526) and every /apex/<name>/... load
-    // returned ENOENT. Expose each flattened dir with a guest-relative
-    // symlink {stage_root}/<name> -> ../system/apex/<name> so both the
-    // no-namespace path translation ({rootfs}/apex/<name>) and the
-    // namespace bind-stacker (stage_root = {rootfs}/apex.twoyi) resolve it.
+    // *.apex ZIP payloads for the loop above to extract. Android's
+    // guest-visible flattened-APEX device layout is /apex/<manifest-name>/,
+    // and every /system/bin symlink + linkerconfig + linker namespace
+    // points there. 6-Z591: expose each as a REAL directory with per-child
+    // relative symlinks (DT_DIR for libapexutil::GetActivePackages — the
+    // 6-Z590 symlink form was DT_LNK and linkerconfig skipped every apex,
+    // run 51488111194) plus a pre-seeded apex-info-list.xml fallback.
     let stage_for_flat = apex_stage_root.clone();
     let (flat_found, flat_created) = expose_flattened_apex_dirs(&cfg.rootfs, &stage_for_flat);
     if flat_found > 0 {
         info!(
-            "[KR64][apex] 6-Z590 FLATTENED-APEX-LAYOUT: {} dir(s) under {}/system/apex, exposed {} at {}/<name>",
+            "[KR64][apex] 6-Z590/6-Z591 FLATTENED-APEX-LAYOUT: {} dir(s) under {}/system/apex, materialized {} real DT_DIR apex(es) at {}/<manifest-name>",
             flat_found, cfg.rootfs, flat_created, apex_stage_root
         );
         // The rn507 dex2oat64 linker-closure class (6-Z528): when the ART
@@ -5887,74 +5884,274 @@ fn flatten_apex_payloads(cfg: &Config) {
     }
 }
 
-/// 6-Z590: create one guest-relative symlink `{stage_root}/{link_name}` ->
-/// `../system/apex/{dir_name}` if absent or wrong. Returns true if created
-/// (or replaced a stale link/empty dir).
-fn expose_one_flattened_apex(rootfs: &str, stage_root: &str, dir_name: &str, link_name: &str) -> bool {
-    let _ = rootfs;
-    let expected = format!("../system/apex/{}", dir_name);
-    let link = format!("{}/{}", stage_root, link_name);
-    let need_link = match std::fs::symlink_metadata(&link) {
-        Err(_) => true,
-        Ok(md) if md.file_type().is_symlink() => match std::fs::read_link(&link) {
-            Ok(t) => t.to_string_lossy() != expected,
-            Err(_) => true,
-        },
-        Ok(md) if md.is_dir() => {
-            if Path::new(&format!("{}/apex_manifest.pb", link)).exists() {
-                false
-            } else {
-                let is_empty = std::fs::read_dir(&link)
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(false);
-                if is_empty {
-                    let _ = std::fs::remove_dir(&link);
-                    true
-                } else {
-                    false
+/// 6-Z591: one flattened-APEX source dir materialized under the guest's
+/// `/apex` plus the manifest fields the fallback apex-info-list.xml needs.
+struct ExposedFlattenedApex {
+    manifest_name: String,
+    dir_name: String,
+    version_code: i64,
+    version_name: String,
+}
+
+/// 6-Z591: materialize one flattened apex `{stage_root}/{expose_name}` as a
+/// REAL directory (DT_DIR for getdents) whose children are guest-relative
+/// symlinks back into `{rootfs}/system/apex/{dir_name}/<child>`:
+///
+///     {stage_root}/{expose_name}/apex_manifest.pb
+///         -> ../../system/apex/{dir_name}/apex_manifest.pb
+///
+/// WHY (run 51488111194 decode): 6-Z590 exposed `/apex/<name>` as symlinks.
+/// linkerconfig's `libapexutil::GetActivePackages("/apex")` skips every
+/// `entry->d_type != DT_DIR`, so it saw ZERO active APEXes even though
+/// init's flattened-apex activation had written `/apex/apex-info-list.xml`
+/// before early-init. The bootstrap linkerconfig therefore emitted the
+/// legacy-only ld.config.txt (no `[apex...]` namespaces, no APEX search
+/// paths): keystore2/app_process64/statsd/netd died with
+/// `library "libandroidicu.so|libstatssocket.so|libnetd_resolv.so" not
+/// found` and zygote looped exit-1 → rung 7 SUBFACEFLINGER ceiling.
+///
+/// A real dir looks like apexd's bind-mounted dir to every DT_DIR scan (and
+/// to init's own `MountDir` mkdir, which accepts EEXIST), while the
+/// per-child relative links keep every resolved path inside the guest
+/// rootfs under the host kernel's symlink resolution (same 6-Z312 rule as
+/// the flattened .apex trees).
+///
+/// Idempotent: an existing symlink at `expose_name` (old 6-Z590 layout) is
+/// replaced by the real dir; an existing real dir is kept and only
+/// missing/wrong child links are (re)created; real children are never
+/// touched. Returns true when anything was created or replaced.
+fn expose_one_flattened_apex(
+    rootfs: &str,
+    stage_root: &str,
+    dir_name: &str,
+    expose_name: &str,
+) -> bool {
+    let src = format!("{}/system/apex/{}", rootfs, dir_name);
+    let target = format!("{}/{}", stage_root, expose_name);
+    let mut changed = false;
+
+    let mut need_create_dir = false;
+    match std::fs::symlink_metadata(&target) {
+        Err(_) => need_create_dir = true,
+        Ok(md) if md.file_type().is_symlink() => {
+            // Old 6-Z590 layout (or any stale link): a symlink is DT_LNK
+            // and invisible to GetActivePackages — replace with a real dir.
+            if let Err(e) = std::fs::remove_file(&target) {
+                warning!(
+                    "[KR64][apex] 6-Z591: cannot remove stale apex symlink {}: {}",
+                    target,
+                    e
+                );
+                return false;
+            }
+            need_create_dir = true;
+        }
+        Ok(md) if md.is_dir() => {}
+        Ok(_) => {
+            warning!(
+                "[KR64][apex] 6-Z591: {} exists but is not a directory — leaving it alone",
+                target
+            );
+            return false;
+        }
+    }
+    if need_create_dir {
+        if let Err(e) = std::fs::create_dir_all(stage_root) {
+            warning!("[KR64][apex] 6-Z591: cannot create {}: {}", stage_root, e);
+            return false;
+        }
+        if let Err(e) = std::fs::create_dir(&target) {
+            warning!(
+                "[KR64][apex] 6-Z591: cannot create apex dir {}: {}",
+                target,
+                e
+            );
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        }
+        changed = true;
+    }
+
+    let children = match std::fs::read_dir(&src) {
+        Ok(c) => c,
+        Err(e) => {
+            warning!("[KR64][apex] 6-Z591: cannot read {}: {}", src, e);
+            return changed;
+        }
+    };
+    for child in children.flatten() {
+        let child_name = match child.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if child_name == "." || child_name == ".." {
+            continue;
+        }
+        let rel = format!("../../system/apex/{}/{}", dir_name, child_name);
+        let dst = format!("{}/{}", target, child_name);
+        match std::fs::symlink_metadata(&dst) {
+            Err(_) => {
+                #[cfg(unix)]
+                match std::os::unix::fs::symlink(&rel, &dst) {
+                    Ok(()) => changed = true,
+                    Err(e) => warning!(
+                        "[KR64][apex] 6-Z591: symlink {} -> {} failed: {}",
+                        dst,
+                        rel,
+                        e
+                    ),
                 }
             }
+            Ok(md) if md.file_type().is_symlink() => {
+                let ok = std::fs::read_link(&dst)
+                    .map(|t| t.to_string_lossy() == rel)
+                    .unwrap_or(false);
+                if !ok {
+                    let _ = std::fs::remove_file(&dst);
+                    #[cfg(unix)]
+                    match std::os::unix::fs::symlink(&rel, &dst) {
+                        Ok(()) => changed = true,
+                        Err(e) => warning!(
+                            "[KR64][apex] 6-Z591: symlink {} -> {} failed: {}",
+                            dst,
+                            rel,
+                            e
+                        ),
+                    }
+                }
+            }
+            Ok(_) => {} // real child (materialized tree or foreign file): keep
         }
-        Ok(_) => false,
-    };
-    if !need_link {
-        return false;
     }
-    if let Err(e) = std::fs::create_dir_all(stage_root) {
-        warning!("[KR64][apex] 6-Z590: cannot create {}: {}", stage_root, e);
-        return false;
-    }
-    if let Ok(md) = std::fs::symlink_metadata(&link) {
-        if md.file_type().is_symlink() {
+    changed
+}
+
+/// 6-Z591: guest-relative convenience alias symlink
+/// `{stage_root}/{dir_name} -> ../system/apex/{dir_name}` for flattened dirs
+/// whose manifest name differs from the directory name (redroid 12:
+/// `com.android.vndk.current` ships manifest `com.android.vndk.v31`). The
+/// real DT_DIR tree is exposed under the manifest name; the alias stays a
+/// DT_LNK, so apex scans skip it (no duplicate module entry) while direct
+/// `/apex/<dir>/...` loads still resolve. Returns true when created/replaced.
+fn expose_flattened_apex_alias(stage_root: &str, dir_name: &str) -> bool {
+    let expected = format!("../system/apex/{}", dir_name);
+    let link = format!("{}/{}", stage_root, dir_name);
+    match std::fs::symlink_metadata(&link) {
+        Ok(md) if md.file_type().is_symlink() => {
+            if std::fs::read_link(&link)
+                .map(|t| t.to_string_lossy() == expected)
+                .unwrap_or(false)
+            {
+                return false;
+            }
             let _ = std::fs::remove_file(&link);
         }
+        Ok(_) => return false, // real dir/file already there — never clobber
+        Err(_) => {}
+    }
+    if let Err(e) = std::fs::create_dir_all(stage_root) {
+        warning!("[KR64][apex] 6-Z591: cannot create {}: {}", stage_root, e);
+        return false;
     }
     #[cfg(unix)]
     match std::os::unix::fs::symlink(&expected, &link) {
-        Ok(()) => {
-            info!(
-                "[KR64][apex] 6-Z590: exposed flattened apex {} -> {}",
-                link, expected
-            );
-            return true;
-        }
+        Ok(()) => return true,
         Err(e) => warning!(
-            "[KR64][apex] 6-Z590: symlink {} -> {} failed: {}",
-            link, expected, e
+            "[KR64][apex] 6-Z591: alias symlink {} -> {} failed: {}",
+            link,
+            expected,
+            e
         ),
     }
     false
 }
 
-/// 6-Z590: expose a flattened-APEX-layout rootfs's `/system/apex/<name>/`
-/// directories at `{stage_root}/<name>` via guest-relative symlinks
-/// (`../system/apex/<name>`). Returns `(flattened_dir_count, links_created)`.
-/// Idempotent: an existing symlink to the same target, or a real directory
-/// that already contains `apex_manifest.pb`, is left untouched.
-/// When the manifest name differs from the directory name (redroid 12:
-/// `com.android.vndk.current` ships manifest `com.android.vndk.v31`, and
-/// linkerconfig reads `/apex/com.android.vndk.v31/...`), an additional
-/// alias symlink under the manifest name is created.
+/// 6-Z591: XML attribute escaping for apex-info-list.xml.
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 6-Z591: write a schema-valid `/apex/apex-info-list.xml` fallback into
+/// `stage_root` BEFORE guest init starts (AOSP 12
+/// `apexd/ApexInfoList.xsd`: root `<apex-info-list>` with 1..N
+/// `<apex-info>` elements; required moduleName/modulePath/versionCode/
+/// versionName/isFactory/isActive). `preinstalledModulePath` is
+/// `/system/apex/<dir>` so linkerconfig's `ApexInfo::InSystem()` is true.
+///
+/// On `ro.apex.updatable=false`, AOSP init's own
+/// `ActivateFlattenedApexesIfPossible()` rewrites this same path (before
+/// early-init, observed in run 51488111194) with `/system/apex/<dir>` as
+/// modulePath; this pre-seeded copy keeps linkerconfig working if init's
+/// activation path is ever skipped, and its 0644 mode is preserved by
+/// init's truncating overwrite. Written atomically via rename. Returns the
+/// entry count, or None if there was nothing to write / the write failed.
+fn write_apex_info_list_xml(stage_root: &str, exposed: &[ExposedFlattenedApex]) -> Option<usize> {
+    if exposed.is_empty() {
+        return None;
+    }
+    let mut xml = String::with_capacity(128 + exposed.len() * 256);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n");
+    for a in exposed {
+        xml.push_str(&format!(
+            "  <apex-info moduleName=\"{}\" modulePath=\"/apex/{}\" preinstalledModulePath=\"/system/apex/{}\" versionCode=\"{}\" versionName=\"{}\" isFactory=\"true\" isActive=\"true\" lastUpdateMillis=\"0\" />\n",
+            xml_escape_attr(&a.manifest_name),
+            xml_escape_attr(&a.manifest_name),
+            xml_escape_attr(&a.dir_name),
+            a.version_code,
+            xml_escape_attr(&a.version_name),
+        ));
+    }
+    xml.push_str("</apex-info-list>\n");
+    let path = format!("{}/apex-info-list.xml", stage_root);
+    let tmp = format!("{}/.apex-info-list.xml.tmp", stage_root);
+    if let Err(e) = std::fs::write(&tmp, xml.as_bytes()) {
+        warning!("[KR64][apex] 6-Z591: cannot write {}: {}", tmp, e);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        warning!(
+            "[KR64][apex] 6-Z591: cannot rename {} -> {}: {}",
+            tmp,
+            path,
+            e
+        );
+        return None;
+    }
+    Some(exposed.len())
+}
+
+/// 6-Z590/6-Z591: expose a flattened-APEX-layout rootfs's
+/// `/system/apex/<dir>/` directories at `{stage_root}/<manifest-name>/` as
+/// REAL directories (DT_DIR) whose children are relative symlinks into the
+/// source dir, then pre-seed `{stage_root}/apex-info-list.xml`. Returns
+/// `(flattened_dir_count, dirs_created_or_completed)`. Idempotent: a
+/// complete real dir is left untouched; stale symlinks from the 6-Z590
+/// layout are replaced. When the manifest name differs from the directory
+/// name (redroid 12: `com.android.vndk.current` ships manifest
+/// `com.android.vndk.v31`), the real tree is exposed under the manifest
+/// name and a DT_LNK convenience alias is kept under the directory name.
 fn expose_flattened_apex_dirs(rootfs: &str, stage_root: &str) -> (usize, usize) {
     let src_dir = format!("{}/system/apex", rootfs);
     let entries = match std::fs::read_dir(&src_dir) {
@@ -5962,7 +6159,9 @@ fn expose_flattened_apex_dirs(rootfs: &str, stage_root: &str) -> (usize, usize) 
         Err(_) => return (0, 0),
     };
     let mut found = 0usize;
-    let mut created = 0usize;
+    let mut exposed = 0usize;
+    let mut infos: Vec<ExposedFlattenedApex> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in entries.flatten() {
         let name = match entry.file_name().into_string() {
             Ok(n) => n,
@@ -5976,18 +6175,39 @@ fn expose_flattened_apex_dirs(rootfs: &str, stage_root: &str) -> (usize, usize) 
             continue;
         }
         found += 1;
-        if expose_one_flattened_apex(rootfs, stage_root, &name, &name) {
-            created += 1;
-        }
-        if let Some(manifest_name) = crate::apex_extract::flattened_apex_manifest_name(&src) {
-            if manifest_name != name && manifest_name.chars().all(|c| c.is_ascii_graphic()) {
-                if expose_one_flattened_apex(rootfs, stage_root, &name, &manifest_name) {
-                    created += 1;
-                }
+        let parsed = crate::apex_extract::flattened_apex_manifest(&src);
+        let (raw_name, version_code, version_name) = match parsed {
+            Some(m) => (m.name, m.version_code, m.version_name),
+            None => (name.clone(), 0, String::new()),
+        };
+        let manifest_name = if !raw_name.is_empty() && raw_name.chars().all(|c| c.is_ascii_graphic())
+        {
+            raw_name
+        } else {
+            name.clone()
+        };
+        if seen_names.insert(manifest_name.clone()) {
+            if expose_one_flattened_apex(rootfs, stage_root, &name, &manifest_name) {
+                exposed += 1;
             }
+            infos.push(ExposedFlattenedApex {
+                manifest_name: manifest_name.clone(),
+                dir_name: name.clone(),
+                version_code,
+                version_name,
+            });
+        }
+        if manifest_name != name {
+            let _ = expose_flattened_apex_alias(stage_root, &name);
         }
     }
-    (found, created)
+    if let Some(n) = write_apex_info_list_xml(stage_root, &infos) {
+        info!(
+            "[KR64][apex] 6-Z591 APEX-INFO-LIST: pre-seeded {} entries at {}/apex-info-list.xml",
+            n, stage_root
+        );
+    }
+    (found, exposed)
 }
 
 /// 6-Z523d: the apex-tree CENSUS + mid-run REPAIR — the rn503 flip hedge.

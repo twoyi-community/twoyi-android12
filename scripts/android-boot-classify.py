@@ -180,6 +180,8 @@ def main(art, out_path):
     # lines here are guest-attributed evidence (the HOST redroid kmsg is
     # not this file).
     kmsg = read(os.path.join(art, "dev-__kmsg__"))
+    # 6-Z591: APEX exposure + generated linker-config forensics (guest rootfs).
+    apex_fx = read(os.path.join(art, "apex-linkerconfig-forensics.txt"))
     watch = read(os.path.join(art, "docker-exec-watch.log"))
     watch_rows = []
     for offset, rows in parse_watch_samples(watch):
@@ -219,6 +221,24 @@ def main(art, out_path):
     # stall between second-stage setup and service starts is visible.
     hit("INIT_SECOND_STAGE", r"init second stage started!", kmsg, "guest-kmsg")
     hit("LINKERCONFIG", r"linkerconfig|/linkerconfig/", kmsg, "guest-kmsg")
+    # 6-Z591: flattened APEX exposure shape and whether the generated
+    # default ld.config.txt carries real APEX namespaces (vs the legacy-only
+    # fallback that starves zygote/keystore2/statsd of APEX libraries).
+    apex_real_dir = bool(re.search(r"^d.*\bcom\.android\.runtime$", apex_fx, re.M))
+    apex_symlink_dir = bool(re.search(r"^l.*\bcom\.android\.runtime\b", apex_fx, re.M))
+    apex_info_list = bool(re.search(r"apex-info-list\.xml", apex_fx))
+    linkerconfig_apex_ns = bool(re.search(r"^\[[^\]]*com\.android\.", apex_fx, re.M))
+    linkerconfig_legacy_only = bool(re.search(r"^\[legacy\]", apex_fx, re.M)) and not linkerconfig_apex_ns
+    if apex_real_dir:
+        hit("APEX_REAL_DIRS", r"com\.android\.runtime", apex_fx, "apex-forensics")
+    if apex_symlink_dir:
+        hit("APEX_SYMLINK_DIRS", r"com\.android\.runtime", apex_fx, "apex-forensics")
+    if apex_info_list:
+        hit("APEX_INFO_LIST", r"apex-info-list\.xml", apex_fx, "apex-forensics")
+    if linkerconfig_apex_ns:
+        hit("LINKERCONFIG_APEX_NAMESPACES", r"^\[[^\]]*com\.android\.", apex_fx, "apex-forensics")
+    if linkerconfig_legacy_only:
+        hit("LINKERCONFIG_LEGACY_ONLY", r"^\[legacy\]", apex_fx, "apex-forensics")
     # 3 PROPERTY_SERVICE — prop wire / property area evidence
     # (`__properties__` alone is NOT proof: kr64 logs "clean property area"
     # before init runs; require a created area file with a size or a real
@@ -311,6 +331,7 @@ def main(art, out_path):
         (r"(?:EACCES|EPERM|permission denied)", "perm"),
         (r"(?:ENOENT|No such file)", "missing-path"),
         (r"(?:mount.*failed|umount.*failed)", "mount"),
+        (r'CANNOT LINK EXECUTABLE[^\n"]{0,160}|library "[^"]+" not found', "link"),
     ]:
         for m in list(re.finditer(pat, kr_all, re.I))[:6]:
             line = kr_all[max(0, m.start() - 100):m.end() + 140].strip().splitlines()
@@ -349,6 +370,13 @@ def main(art, out_path):
         "evidence": evidence,
         "app_pid": app_pid,
         "guest_processes": guest_name_list,
+        "apex_forensics": {
+            "real_dir_com_android_runtime": apex_real_dir,
+            "symlink_com_android_runtime": apex_symlink_dir,
+            "apex_info_list_present": apex_info_list,
+            "linkerconfig_apex_namespaces": linkerconfig_apex_ns,
+            "linkerconfig_legacy_only": linkerconfig_legacy_only,
+        },
         "post_mortem": post_mortem,
         "blockers_sample": blockers[:24],
         "honest_note": "BOOT_COMPLETED rung fires ONLY on the kr64 bridge for a "
