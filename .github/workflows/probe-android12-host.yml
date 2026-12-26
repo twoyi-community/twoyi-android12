@@ -95,7 +95,7 @@ jobs:
             echo "=== proc cmdline"; run 'cat /proc/cmdline | head -c 1500; echo'
             echo "=== ro.apex.updatable in prop files"; run 'grep -n "ro.apex" /system/build.prop /vendor/build.prop /vendor/default.prop /system/etc/prop.default /product/build.prop /odm/etc/build.prop 2>&1 | head -20'
             echo "=== init binary ro.apex string"; run 'grep -ac "ro.apex.updatable" /system/bin/init; grep -ao "ro.apex.updatable" /system/bin/init | head -2'
-            echo "=== linkerconfig manual regen test"; run 'rm -rf /tmp/lc-test; /apex/com.android.runtime/bin/linkerconfig --target /tmp/lc-test; echo "exit=$?"; ls -la /tmp/lc-test | head -20; diff -rq /linkerconfig /tmp/lc-test | head -20; sha256sum /linkerconfig/ld.config.txt /tmp/lc-test/ld.config.txt'
+            echo "=== linkerconfig manual regen test"; run 'rm -rf /tmp/lc-test; mkdir -p /tmp/lc-test; /apex/com.android.runtime/bin/linkerconfig --target /tmp/lc-test; echo "exit=$?"; ls -la /tmp/lc-test | head -20; diff -rq /linkerconfig /tmp/lc-test | head -20; sha256sum /linkerconfig/ld.config.txt /tmp/lc-test/ld.config.txt'
             echo "=== apexd logcat full grep"; run 'logcat -d 2>/dev/null | grep -iE "apexd|linkerconfig|linker config" | head -40'
           } | tee /tmp/probe/host-dump.txt
           mkdir -p /tmp/probe/hostbins
@@ -137,6 +137,7 @@ jobs:
             sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out 2>&1 || echo "chroot linkerconfig exit=$?"
             echo "=== after run"; sudo find rootfs/linkerconfig/out -maxdepth 3 | head -40; sudo ls -la rootfs/linkerconfig/out
             echo "=== chroot strace APEX-aware linkerconfig --target /linkerconfig/out2"
+            sudo mkdir -p rootfs/linkerconfig/out2
             sudo chroot rootfs strace -f -o /linkerconfig/strace.log /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out2 2>&1 || echo "chroot strace linkerconfig exit=$?"
             sudo tail -40 rootfs/linkerconfig/strace.log 2>/dev/null || true
             echo "=== chroot APEX-aware linkerconfig --target /linkerconfig (host target spelling)"
@@ -145,6 +146,31 @@ jobs:
             echo "=== bootstrap run"
             sudo chroot rootfs /system/bin/bootstrap/linkerconfig --target /linkerconfig/bootstrap 2>&1 || echo "chroot bootstrap exit=$?"
             sudo ls -la rootfs/linkerconfig/bootstrap
+            echo "=== REAL apex tree test (hardlinked files, host-style xml)"
+            sudo rm -rf rootfs/apex/com.android.*
+            for d in rootfs/system/apex/*; do
+              [ -d "$d" ] || continue
+              [ -f "$d/apex_manifest.pb" ] || continue
+              n=$(sudo python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); print(d[2:2+d[1]].decode())' "$d/apex_manifest.pb")
+              sudo rm -rf "rootfs/apex/$n"
+              sudo cp -al "$d" "rootfs/apex/$n" || sudo cp -a "$d" "rootfs/apex/$n"
+            done
+            sudo ls -la rootfs/apex | head -30
+            sudo ls -la rootfs/apex/com.android.runtime | head -12
+            echo "=== run linkerconfig with seeder xml + REAL apex -> out4"
+            sudo mkdir -p rootfs/linkerconfig/out4
+            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out4 2>&1 || echo "chroot out4 exit=$?"
+            sudo ls -la rootfs/linkerconfig/out4 | head -20
+            sudo sha256sum rootfs/linkerconfig/out4/ld.config.txt /tmp/probe/host-ld.config.txt 2>&1 || true
+            echo "=== copy host xml, run linkerconfig with REAL apex -> out3"
+            sudo cp /tmp/probe/host-apex-info-list.xml rootfs/apex/apex-info-list.xml
+            sudo mkdir -p rootfs/linkerconfig/out3
+            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out3 2>&1 || echo "chroot out3 exit=$?"
+            sudo ls -la rootfs/linkerconfig/out3 | head -20
+            sudo sha256sum rootfs/linkerconfig/out3/ld.config.txt /tmp/probe/host-ld.config.txt 2>&1 || true
+            echo "=== diff host linkerconfig vs out3"; diff -rq /tmp/probe/host-linkerconfig/linkerconfig rootfs/linkerconfig/out3 | head -30 || true
+            echo "=== diff host linkerconfig vs out4"; diff -rq /tmp/probe/host-linkerconfig/linkerconfig rootfs/linkerconfig/out4 | head -30 || true
+            sudo cp -a rootfs/linkerconfig/strace.log /tmp/probe/chroot-strace.log 2>/dev/null || true
             sudo umount rootfs/proc 2>/dev/null || true
             sudo umount rootfs/dev 2>/dev/null || true
           } | tee /tmp/probe/chroot-dump.txt
