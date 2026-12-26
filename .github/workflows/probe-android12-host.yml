@@ -23,6 +23,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Provision binderfs + adb
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends android-tools-adb
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || echo "modules-extra unavailable - probing existing modules"
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          sudo mkdir -p /dev/binderfs
+          mountpoint -q /dev/binderfs || sudo mount -t binder binder /dev/binderfs || true
+          ls -la /dev/binderfs/
+          test -e /dev/binderfs/binder
+          sudo ln -sfn /dev/binderfs/binder /dev/binder
+          sudo ln -sfn /dev/binderfs/hwbinder /dev/hwbinder
+          sudo ln -sfn /dev/binderfs/vndbinder /dev/vndbinder
+          command -v docker >/dev/null || sudo apt-get install -y docker.io
+          docker --version
+
       - name: Boot host redroid 64only
         run: |
           set -e
