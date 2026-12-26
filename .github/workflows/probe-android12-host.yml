@@ -27,7 +27,7 @@ jobs:
         run: |
           set -e
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends android-tools-adb
+          sudo apt-get install -y --no-install-recommends android-tools-adb strace
           sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || echo "modules-extra unavailable - probing existing modules"
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
           sudo mkdir -p /dev/binderfs
@@ -90,7 +90,17 @@ jobs:
             echo "=== init.rc linkerconfig lines"; run 'grep -nE "linkerconfig|update_linker|apex" /system/etc/init/hw/init.rc | head -20'
             echo "=== getprop ro.apex.updatable raw"; run 'getprop ro.apex.updatable | od -c | head -3'
             echo "=== mount apex/linkerconfig"; run 'mount | grep -E "apex|linkerconfig" | head -8'
+            echo "=== host binary hashes"; run 'sha256sum /system/bin/init /system/bin/apexd /system/bin/bootstrap/linkerconfig /system/apex/com.android.runtime/bin/linkerconfig'
+            echo "=== apex props"; run 'getprop | grep -i apex | head -30'
+            echo "=== proc cmdline"; run 'cat /proc/cmdline | head -c 1500; echo'
+            echo "=== ro.apex.updatable in prop files"; run 'grep -n "ro.apex" /system/build.prop /vendor/build.prop /vendor/default.prop /system/etc/prop.default /product/build.prop /odm/etc/build.prop 2>&1 | head -20'
+            echo "=== init binary ro.apex string"; run 'grep -ac "ro.apex.updatable" /system/bin/init; grep -ao "ro.apex.updatable" /system/bin/init | head -2'
+            echo "=== linkerconfig manual regen test"; run 'rm -rf /tmp/lc-test; /apex/com.android.runtime/bin/linkerconfig --target /tmp/lc-test; echo "exit=$?"; ls -la /tmp/lc-test | head -20; diff -rq /linkerconfig /tmp/lc-test | head -20; sha256sum /linkerconfig/ld.config.txt /tmp/lc-test/ld.config.txt'
+            echo "=== apexd logcat full grep"; run 'logcat -d 2>/dev/null | grep -iE "apexd|linkerconfig|linker config" | head -40'
           } | tee /tmp/probe/host-dump.txt
+          mkdir -p /tmp/probe/hostbins
+          timeout 90 sudo docker exec redroid tar -cf - -C / system/bin/init system/bin/apexd system/bin/bootstrap/linkerconfig system/apex/com.android.runtime/bin/linkerconfig > /tmp/probe/hostbins.tar 2>/dev/null || true
+          sudo tar -xf /tmp/probe/hostbins.tar -C /tmp/probe/hostbins 2>/dev/null || true
           timeout 60 sudo docker exec redroid cat /linkerconfig/ld.config.txt > /tmp/probe/host-ld.config.txt 2>/dev/null || true
           timeout 60 sudo docker exec redroid cat /linkerconfig/apex.libraries.config.txt > /tmp/probe/host-apex.libraries.config.txt 2>/dev/null || true
           timeout 60 sudo docker exec redroid cat /apex/apex-info-list.xml > /tmp/probe/host-apex-info-list.xml 2>/dev/null || true
@@ -119,15 +129,24 @@ jobs:
             echo "=== seeded apex tree"; sudo ls -la rootfs/apex | head -40
             echo "=== seeded runtime apex"; sudo ls -la rootfs/apex/com.android.runtime | head -20
             echo "=== seeded xml head"; sudo head -8 rootfs/apex/apex-info-list.xml
+            sudo mount -t proc proc rootfs/proc || echo "mount proc failed"
+            sudo mount --bind /dev rootfs/dev || echo "mount dev failed"
+            echo "=== chroot help"
+            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --help 2>&1 | head -10 || echo "chroot help exit=$?"
             echo "=== chroot APEX-aware linkerconfig --target /linkerconfig/out"
             sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out 2>&1 || echo "chroot linkerconfig exit=$?"
             echo "=== after run"; sudo find rootfs/linkerconfig/out -maxdepth 3 | head -40; sudo ls -la rootfs/linkerconfig/out
+            echo "=== chroot strace APEX-aware linkerconfig --target /linkerconfig/out2"
+            sudo chroot rootfs strace -f -o /linkerconfig/strace.log /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out2 2>&1 || echo "chroot strace linkerconfig exit=$?"
+            sudo tail -40 rootfs/linkerconfig/strace.log 2>/dev/null || true
             echo "=== chroot APEX-aware linkerconfig --target /linkerconfig (host target spelling)"
             sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig 2>&1 || echo "chroot linkerconfig2 exit=$?"
             sudo ls -la rootfs/linkerconfig | head -40
             echo "=== bootstrap run"
             sudo chroot rootfs /system/bin/bootstrap/linkerconfig --target /linkerconfig/bootstrap 2>&1 || echo "chroot bootstrap exit=$?"
             sudo ls -la rootfs/linkerconfig/bootstrap
+            sudo umount rootfs/proc 2>/dev/null || true
+            sudo umount rootfs/dev 2>/dev/null || true
           } | tee /tmp/probe/chroot-dump.txt
           sudo rm -rf /tmp/probe/gen-linkerconfig
           sudo cp -a rootfs/linkerconfig /tmp/probe/gen-linkerconfig
