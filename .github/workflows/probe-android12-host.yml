@@ -77,19 +77,27 @@ jobs:
             echo "=== ls -la /apex/com.android.runtime"; run 'ls -la /apex/com.android.runtime | head -20'
             echo "=== ls -la /apex/com.android.vndk.current"; run 'ls -la /apex/com.android.vndk.current 2>&1 | head -12'
             echo "=== ls -la /linkerconfig"; run 'ls -la /linkerconfig /linkerconfig/bootstrap /linkerconfig/default'
+            echo "=== linkerconfig subdirs"; run 'for d in /linkerconfig/com.android.*; do echo "-- $d"; ls -la "$d"; for f in "$d"/*; do echo "   $f:"; head -20 "$f"; done; done | head -120'
+            echo "=== apex.libraries.config.txt"; run 'cat /linkerconfig/apex.libraries.config.txt 2>&1 | head -30'
             echo "=== sizes"; run 'wc -c /linkerconfig/ld.config.txt /linkerconfig/default/ld.config.txt /linkerconfig/bootstrap/ld.config.txt'
             echo "=== sections ld.config.txt"; run 'grep -n "^\[" /linkerconfig/ld.config.txt | head -80'
             echo "=== com_android_runtime refs"; run 'grep -n "com_android_runtime\|com.android.runtime" /linkerconfig/ld.config.txt | head -30'
+            echo "=== apex refs in ld.config"; run 'grep -n "/apex/" /linkerconfig/ld.config.txt | head -30'
             echo "=== ld.config.txt head 80"; run 'head -80 /linkerconfig/ld.config.txt'
             echo "=== bootstrap head 40"; run 'head -40 /linkerconfig/bootstrap/ld.config.txt 2>&1'
             echo "=== apex-info-list.xml head 30"; run 'head -30 /apex/apex-info-list.xml 2>&1'
-            echo "=== mount apex/linkerconfig"; run 'mount | grep -E "apex|linkerconfig" | head -30'
+            echo "=== logcat linkerconfig/apex lines"; run 'logcat -d -s init linkerconfig apexd 2>&1 | grep -iE "linker|apex" | head -30'
+            echo "=== init.rc linkerconfig lines"; run 'grep -nE "linkerconfig|update_linker|apex" /system/etc/init/hw/init.rc | head -20'
+            echo "=== getprop ro.apex.updatable raw"; run 'getprop ro.apex.updatable | od -c | head -3'
+            echo "=== mount apex/linkerconfig"; run 'mount | grep -E "apex|linkerconfig" | head -8'
           } | tee /tmp/probe/host-dump.txt
-          sudo docker cp redroid:/linkerconfig/ld.config.txt /tmp/probe/host-ld.config.txt 2>&1 || true
-          sudo docker cp redroid:/linkerconfig/default/ld.config.txt /tmp/probe/host-default-ld.config.txt 2>&1 || true
-          sudo docker cp redroid:/linkerconfig/bootstrap/ld.config.txt /tmp/probe/host-bootstrap-ld.config.txt 2>&1 || true
-          sudo docker cp redroid:/apex/apex-info-list.xml /tmp/probe/host-apex-info-list.xml 2>&1 || true
+          timeout 60 sudo docker exec redroid cat /linkerconfig/ld.config.txt > /tmp/probe/host-ld.config.txt 2>/dev/null || true
+          timeout 60 sudo docker exec redroid cat /linkerconfig/apex.libraries.config.txt > /tmp/probe/host-apex.libraries.config.txt 2>/dev/null || true
+          timeout 60 sudo docker exec redroid cat /apex/apex-info-list.xml > /tmp/probe/host-apex-info-list.xml 2>/dev/null || true
+          timeout 60 sudo docker exec redroid tar -cf - -C / linkerconfig > /tmp/probe/host-linkerconfig.tar 2>/dev/null || true
+          mkdir -p /tmp/probe/host-linkerconfig && sudo tar -xf /tmp/probe/host-linkerconfig.tar -C /tmp/probe/host-linkerconfig 2>/dev/null || true
           sudo chown -R "$USER:$USER" /tmp/probe
+          wc -c /tmp/probe/host-ld.config.txt /tmp/probe/host-linkerconfig.tar 2>&1 || true
           ls -la /tmp/probe
 
       - name: Chroot linkerconfig generation on r1 rootfs
@@ -105,30 +113,33 @@ jobs:
               --pattern 'ROOTFS_MANIFEST.json'
           ls -la /tmp/r2
           sudo tar -xzf twoyi-android12-aosp-arm64-redroid12-64-r1.tar.gz -C rootfs
-          sudo python3 scripts/seed-flattened-apex.py --rootfs rootfs | tee /tmp/probe/seed.log
-          sudo mkdir -p rootfs/linkerconfig/bootstrap rootfs/linkerconfig/default
+          sudo python3 "$GITHUB_WORKSPACE/scripts/seed-flattened-apex.py" --rootfs rootfs 2>&1 | tee /tmp/probe/seed.log
+          sudo mkdir -p rootfs/linkerconfig/bootstrap rootfs/linkerconfig/default rootfs/linkerconfig/out
           {
             echo "=== seeded apex tree"; sudo ls -la rootfs/apex | head -40
             echo "=== seeded runtime apex"; sudo ls -la rootfs/apex/com.android.runtime | head -20
             echo "=== seeded xml head"; sudo head -8 rootfs/apex/apex-info-list.xml
-            echo "=== chroot linkerconfig run"
-            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/default 2>&1 || echo "chroot linkerconfig exit=$?"
-            echo "=== after run"; sudo ls -la rootfs/linkerconfig/default
+            echo "=== chroot APEX-aware linkerconfig --target /linkerconfig/out"
+            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out 2>&1 || echo "chroot linkerconfig exit=$?"
+            echo "=== after run"; sudo find rootfs/linkerconfig/out -maxdepth 3 | head -40; sudo ls -la rootfs/linkerconfig/out
+            echo "=== chroot APEX-aware linkerconfig --target /linkerconfig (host target spelling)"
+            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig 2>&1 || echo "chroot linkerconfig2 exit=$?"
+            sudo ls -la rootfs/linkerconfig | head -40
             echo "=== bootstrap run"
             sudo chroot rootfs /system/bin/bootstrap/linkerconfig --target /linkerconfig/bootstrap 2>&1 || echo "chroot bootstrap exit=$?"
             sudo ls -la rootfs/linkerconfig/bootstrap
           } | tee /tmp/probe/chroot-dump.txt
-          if [ -f rootfs/linkerconfig/default/ld.config.txt ]; then
-            sudo cp rootfs/linkerconfig/default/ld.config.txt /tmp/probe/gen-ld.config.txt
-            sudo cp rootfs/linkerconfig/default/ld.config.txt rootfs/linkerconfig/ld.config.txt
-            sudo chown "$USER:$USER" /tmp/probe/gen-ld.config.txt
-            echo "=== generated sections"; grep -n '^\[' /tmp/probe/gen-ld.config.txt | head -80
-            echo "=== generated com_android_runtime refs"; grep -n 'com_android_runtime\|com.android.runtime' /tmp/probe/gen-ld.config.txt | head -30
-            echo "=== generated head 80"; head -80 /tmp/probe/gen-ld.config.txt
-            echo "=== diff vs host default"; diff -u /tmp/probe/host-default-ld.config.txt /tmp/probe/gen-ld.config.txt | head -60 || true
-          else
-            echo "NO ld.config.txt generated"
-          fi
+          sudo rm -rf /tmp/probe/gen-linkerconfig
+          sudo cp -a rootfs/linkerconfig /tmp/probe/gen-linkerconfig
+          sudo chown -R "$USER:$USER" /tmp/probe
+          for f in /tmp/probe/gen-linkerconfig/out/ld.config.txt /tmp/probe/gen-linkerconfig/ld.config.txt; do
+            if [ -s "$f" ]; then
+              echo "=== generated ($f) sections"; grep -n '^\[' "$f" | head -80
+              echo "=== generated apex refs"; grep -n '/apex/\|com_android_' "$f" | head -40
+              echo "=== diff vs host default"; diff -u /tmp/probe/host-ld.config.txt "$f" | head -40 || true
+            fi
+          done
+          echo "=== gen-linkerconfig sizes"; find /tmp/probe/gen-linkerconfig -maxdepth 2 -printf '%s %p\n' | sort -rn | head -25
 
       - name: Upload probe artifacts
         if: always()
