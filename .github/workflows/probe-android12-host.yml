@@ -170,6 +170,12 @@ jobs:
             sudo sha256sum rootfs/linkerconfig/out3/ld.config.txt /tmp/probe/host-ld.config.txt 2>&1 || true
             echo "=== diff host linkerconfig vs out3"; diff -rq /tmp/probe/host-linkerconfig/linkerconfig rootfs/linkerconfig/out3 | head -30 || true
             echo "=== diff host linkerconfig vs out4"; diff -rq /tmp/probe/host-linkerconfig/linkerconfig rootfs/linkerconfig/out4 | head -30 || true
+            echo "=== strace REAL apex run -> out5"
+            sudo mkdir -p rootfs/linkerconfig/out5
+            sudo chroot rootfs strace -f -o /linkerconfig/strace-real.log /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/out5 > /tmp/probe/lc-real.out 2>&1 || echo "strace real exit=$?"
+            sudo cp rootfs/linkerconfig/strace-real.log /tmp/probe/chroot-strace-real.log 2>/dev/null || true
+            echo "=== strace real tail"; sudo tail -45 rootfs/linkerconfig/strace-real.log 2>/dev/null || true
+            echo "=== lc-real.out"; cat /tmp/probe/lc-real.out 2>/dev/null | head -20
             sudo cp -a rootfs/linkerconfig/strace.log /tmp/probe/chroot-strace.log 2>/dev/null || true
             sudo umount rootfs/proc 2>/dev/null || true
             sudo umount rootfs/dev 2>/dev/null || true
