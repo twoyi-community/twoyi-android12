@@ -1,0 +1,122 @@
+# 6-Z595 diagnostic probe (temporary, workflow_dispatch):
+#  1. Boot the 64only redroid 12 HOST container (the one that DOES reach
+#     sys.boot_completed=1) and dump its own /apex, /linkerconfig and
+#     ld.config.txt — the ground truth for how a real root Android 12 with
+#     this flattened-APEX rootfs ends up with a working linker config.
+#  2. On the same arm64 runner, extract the r1 twoyi rootfs, seed the /apex
+#     tree offline (scripts/seed-flattened-apex.py), chroot it and run the
+#     REAL APEX-aware linkerconfig to produce linkerconfig/default/ld.config.txt,
+#     then dump + upload the result.
+name: Probe Android 12 host linkerconfig (arm64)
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Boot host redroid 64only
+        run: |
+          set -e
+          mkdir -p /tmp/probe
+          sudo docker pull redroid/redroid:12.0.0_64only-latest
+          timeout 30 adb start-server || true
+          sudo docker run -d --rm --privileged \
+              --name redroid \
+              -v /dev/binderfs:/dev/binderfs:rw \
+              -v "$HOME/redroid-data:/data" \
+              -p 5555:5555 \
+              redroid/redroid:12.0.0_64only-latest \
+              androidboot.use_memfd=1 \
+              androidboot.redroid_gpu_mode=guest \
+              androidboot.redroid_width=720 androidboot.redroid_height=1600 \
+              androidboot.redroid_dpi=320
+          t0=$SECONDS
+          ok=""
+          while [ $((SECONDS - t0)) -lt 300 ]; do
+            inboot=$(timeout 12 sudo docker exec redroid /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$inboot" = "1" ]; then ok=1; echo "host redroid booted after $((SECONDS - t0))s"; break; fi
+            sleep 4
+          done
+          if [ -z "$ok" ]; then echo "host redroid did NOT boot"; sudo docker ps -a; sudo docker logs redroid 2>&1 | tail -30; exit 1; fi
+
+      - name: Dump host container linkerconfig ground truth
+        run: |
+          set -e
+          OUT=/tmp/probe
+          mkdir -p "$OUT"
+          run() { timeout 40 sudo docker exec redroid /system/bin/sh -c "$1" 2>&1 || true; }
+          {
+            echo "=== getprop"; run 'getprop ro.apex.updatable; getprop ro.zygote; getprop sys.boot_completed; getprop ro.vndk.version; getprop ro.product.cpu.abilist64'
+            echo "=== ls -la /apex"; run 'ls -la /apex | head -40'
+            echo "=== ls -la /apex/com.android.runtime"; run 'ls -la /apex/com.android.runtime | head -20'
+            echo "=== ls -la /apex/com.android.vndk.current"; run 'ls -la /apex/com.android.vndk.current 2>&1 | head -12'
+            echo "=== ls -la /linkerconfig"; run 'ls -la /linkerconfig /linkerconfig/bootstrap /linkerconfig/default'
+            echo "=== sizes"; run 'wc -c /linkerconfig/ld.config.txt /linkerconfig/default/ld.config.txt /linkerconfig/bootstrap/ld.config.txt'
+            echo "=== sections ld.config.txt"; run 'grep -n "^\[" /linkerconfig/ld.config.txt | head -80'
+            echo "=== com_android_runtime refs"; run 'grep -n "com_android_runtime\|com.android.runtime" /linkerconfig/ld.config.txt | head -30'
+            echo "=== ld.config.txt head 80"; run 'head -80 /linkerconfig/ld.config.txt'
+            echo "=== bootstrap head 40"; run 'head -40 /linkerconfig/bootstrap/ld.config.txt 2>&1'
+            echo "=== apex-info-list.xml head 30"; run 'head -30 /apex/apex-info-list.xml 2>&1'
+            echo "=== mount apex/linkerconfig"; run 'mount | grep -E "apex|linkerconfig" | head -30'
+          } | tee /tmp/probe/host-dump.txt
+          sudo docker cp redroid:/linkerconfig/ld.config.txt /tmp/probe/host-ld.config.txt 2>&1 || true
+          sudo docker cp redroid:/linkerconfig/default/ld.config.txt /tmp/probe/host-default-ld.config.txt 2>&1 || true
+          sudo docker cp redroid:/linkerconfig/bootstrap/ld.config.txt /tmp/probe/host-bootstrap-ld.config.txt 2>&1 || true
+          sudo docker cp redroid:/apex/apex-info-list.xml /tmp/probe/host-apex-info-list.xml 2>&1 || true
+          sudo chown -R "$USER:$USER" /tmp/probe
+          ls -la /tmp/probe
+
+      - name: Chroot linkerconfig generation on r1 rootfs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p /tmp/r2/rootfs /tmp/probe
+          cd /tmp/r2
+          gh release download android12-aosp-arm64-redroid12-64-r1 \
+              --repo twoyi-community/twoyi-android12 \
+              --pattern 'twoyi-android12-aosp-arm64-redroid12-64-r1.tar.gz' \
+              --pattern 'ROOTFS_MANIFEST.json'
+          ls -la /tmp/r2
+          sudo tar -xzf twoyi-android12-aosp-arm64-redroid12-64-r1.tar.gz -C rootfs
+          sudo python3 scripts/seed-flattened-apex.py --rootfs rootfs | tee /tmp/probe/seed.log
+          sudo mkdir -p rootfs/linkerconfig/bootstrap rootfs/linkerconfig/default
+          {
+            echo "=== seeded apex tree"; sudo ls -la rootfs/apex | head -40
+            echo "=== seeded runtime apex"; sudo ls -la rootfs/apex/com.android.runtime | head -20
+            echo "=== seeded xml head"; sudo head -8 rootfs/apex/apex-info-list.xml
+            echo "=== chroot linkerconfig run"
+            sudo chroot rootfs /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig/default 2>&1 || echo "chroot linkerconfig exit=$?"
+            echo "=== after run"; sudo ls -la rootfs/linkerconfig/default
+            echo "=== bootstrap run"
+            sudo chroot rootfs /system/bin/bootstrap/linkerconfig --target /linkerconfig/bootstrap 2>&1 || echo "chroot bootstrap exit=$?"
+            sudo ls -la rootfs/linkerconfig/bootstrap
+          } | tee /tmp/probe/chroot-dump.txt
+          if [ -f rootfs/linkerconfig/default/ld.config.txt ]; then
+            sudo cp rootfs/linkerconfig/default/ld.config.txt /tmp/probe/gen-ld.config.txt
+            sudo cp rootfs/linkerconfig/default/ld.config.txt rootfs/linkerconfig/ld.config.txt
+            sudo chown "$USER:$USER" /tmp/probe/gen-ld.config.txt
+            echo "=== generated sections"; grep -n '^\[' /tmp/probe/gen-ld.config.txt | head -80
+            echo "=== generated com_android_runtime refs"; grep -n 'com_android_runtime\|com.android.runtime' /tmp/probe/gen-ld.config.txt | head -30
+            echo "=== generated head 80"; head -80 /tmp/probe/gen-ld.config.txt
+            echo "=== diff vs host default"; diff -u /tmp/probe/host-default-ld.config.txt /tmp/probe/gen-ld.config.txt | head -60 || true
+          else
+            echo "NO ld.config.txt generated"
+          fi
+
+      - name: Upload probe artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-android12-linkerconfig
+          path: /tmp/probe
+          if-no-files-found: warn
