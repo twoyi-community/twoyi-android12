@@ -79,7 +79,7 @@ pub fn populate_proc(rootfs: &str, cpu_count: u32, mem_mb: u64) -> std::io::Resu
     write_proc_version(&proc_dir)?;
     write_proc_cpuinfo(&proc_dir, cpu_count)?;
     write_proc_meminfo(&proc_dir, mem_mb)?;
-    write_proc_cmdline(&proc_dir)?;
+    write_proc_cmdline(rootfs, &proc_dir)?;
     write_proc_mounts(&proc_dir)?;
     write_proc_self(&proc_dir)?;
     write_proc_sys(&proc_dir)?;
@@ -378,57 +378,143 @@ fn write_proc_meminfo(proc_dir: &str, mem_mb: u64) -> std::io::Result<()> {
 ///   - `androidboot.verifiedbootstate` → "green" for verified boot
 ///
 /// See `system/core/init/README.md` in AOSP for the full list.
-fn write_proc_cmdline(proc_dir: &str) -> std::io::Result<()> {
+/// 6-Z599: the `ro.zygote` configuration the guest rootfs will actually
+/// load from its own `init.${ro.zygote}.rc` import (init.rc:12).
+///
+/// AOSP init maps `androidboot.zygote=<v>` from the kernel cmdline to the
+/// read-only property `ro.zygote` BEFORE the .prop files load, so a
+/// hardcoded cmdline value WINS over the rootfs's vendor/build.prop. rn11
+/// proved the consequence on the 64-bit-only redroid12-64 rootfs: the
+/// cmdline said `zygote64_32`, vendor/build.prop's `ro.zygote=zygote64`
+/// was rejected ("Could not set 'ro.zygote' to 'zygote64' ... already
+/// set"), init imported the NON-EXISTENT `/system/etc/init/hw/
+/// init.zygote64_32.rc`, and the `zygote` service was never defined —
+/// `start zygote` logged "service zygote not found", so rung 7 was a
+/// ceiling with no zygote/system_server at all.
+///
+/// Resolution order:
+///   1. Flattened-APEX (Android 12+) rootfs: the `ro.zygote=<v>` value
+///      from the rootfs's own prop files, if `system/etc/init/hw/
+///      init.<v>.rc` exists. redroid12-64 → `zygote64`.
+///   2. `init.zygote64_32.rc` shipped (legacy 32+64 GSIs / 8.1 / 11) →
+///      keep the historical `zygote64_32` (no regression on old rootfs).
+///   3. `ro.zygote` prop value even without an rc file check.
+///   4. `init.zygote64.rc` shipped → `zygote64`.
+///   5. historical default `zygote64_32`.
+fn guest_zygote_config(rootfs: &str) -> String {
+    let hw = format!("{}/system/etc/init/hw", rootfs);
+    let rc_exists = |v: &str| Path::new(&format!("{}/init.{}.rc", hw, v)).exists();
+    let flattened =
+        Path::new(&format!("{}/system/bin/bootstrap/linkerconfig", rootfs)).exists();
+    let mut prop_val: Option<String> = None;
+    for rel in [
+        "vendor/build.prop",
+        "vendor/default.prop",
+        "system/build.prop",
+        "system/default.prop",
+        "system/etc/prop.default",
+        "product/build.prop",
+        "odm/etc/build.prop",
+        "odm/build.prop",
+    ] {
+        if let Ok(s) = fs::read_to_string(format!("{}/{}", rootfs, rel)) {
+            for line in s.lines() {
+                let line = line.trim();
+                if let Some(v) = line.strip_prefix("ro.zygote=") {
+                    let v = v.trim();
+                    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        prop_val = Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if flattened {
+        if let Some(v) = prop_val.as_deref() {
+            if rc_exists(v) {
+                return v.to_string();
+            }
+        }
+    }
+    if rc_exists("zygote64_32") {
+        return "zygote64_32".to_string();
+    }
+    if let Some(v) = prop_val.as_deref() {
+        if rc_exists(v) {
+            return v.to_string();
+        }
+    }
+    if rc_exists("zygote64") {
+        return "zygote64".to_string();
+    }
+    "zygote64_32".to_string()
+}
+
+fn write_proc_cmdline(rootfs: &str, proc_dir: &str) -> std::io::Result<()> {
+    let zygote = guest_zygote_config(rootfs);
+    let (abilist, abilist32) = if zygote == "zygote64" {
+        // 64-bit-only runtime (redroid12-64): do not advertise a 32-bit
+        // ABI / start boringssl_self_test_apex32 for a missing binary.
+        ("arm64-v8a", "")
+    } else {
+        (
+            "arm64-v8a,armeabi-v7a,armeabi",
+            "androidboot.product.cpu.abilist32=armeabi-v7a,armeabi ",
+        )
+    };
     // Use a Treble-style hardware name. The GSI expects `androidboot.hardware=twoyi`
     // — we patch the guest's `init.rc` to look for `/system/etc/init/hw/init.twoyi.rc`
     // (which we ship as part of the ROM patches).
-    let content = concat!(
-        "androidboot.hardware=twoyi ",
-        "androidboot.bootdevice=virtual ",
-        "androidboot.boot_slots_suffix=_a ",
-        "androidboot.serialno=twoyi0001 ",
-        "androidboot.verifiedbootstate=green ",
-        "androidboot.space=false ",
-        "androidboot.mode=normal ",
-        "androidboot.vbmeta.device=virtual ",
-        "androidboot.vbmeta.avb_version=1.2 ",
-        "androidboot.baseband=unknown ",
-        "androidboot.kerneltype=twoyi ",
-        "androidboot.bootreason=kernel-replacement ",
-        // CPU ABI info — required by Zygote to decide which zygote to start.
-        // Without these, Zygote cannot boot.
-        "androidboot.product.cpu.abi=arm64-v8a ",
-        "androidboot.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi ",
-        "androidboot.product.cpu.abilist64=arm64-v8a ",
-        "androidboot.product.cpu.abilist32=armeabi-v7a,armeabi ",
-        // Additional boot params Android expects
-        "androidboot.veritymode=enforcing ",
-        "androidboot.fstab_suffix=default ",
-        "androidboot.zygote=zygote64_32 ",
-        // 6-Z378: the Android emulator boot contract. init's
-        // ProcessKernelCmdline (property_service.cpp) runs its ro.kernel.*
-        // export pass ONLY when pass 1 saw a bare "qemu" key on the cmdline
-        // (the for_emulator gate — vendored reference:
-        // docs/reference/aosp-init/property_service.cpp). Without it
-        // ro.kernel.qemu is never set and every emulator-conditional guest
-        // consumer breaks. rn334 decode: goldfish-ril's isInEmulator()
-        // (device/generic/goldfish radio/ril/misc.c) is a pure
-        // __system_property_get("ro.kernel.qemu") existence probe → false →
-        // RIL_Init returned NULL → RIL_register(NULL) early-returned (the
-        // configureRpcThreadpool in radio::registerService never ran) →
-        // rild's rilc_thread_pool() hit libhwbinder's LOG_ALWAYS_FATAL
-        // "HIDL joinRpcThreadpool without calling configureRpcThreadPool."
-        // → init restart loop 22×. The recovery cmdline already carries
-        // qemu=1 (lib.rs twrp-cmdline); the android boot now matches the
-        // reference ranchu boot (init.ranchu.rc consumers included).
-        "qemu=1 ",
-        "kpti=off ",
-        "ssbd=force-off ",
-        "rcu_nocbs=0-7 ",
-        "rw",
-        "\n",
+    let content = format!(
+        concat!(
+            "androidboot.hardware=twoyi ",
+            "androidboot.bootdevice=virtual ",
+            "androidboot.boot_slots_suffix=_a ",
+            "androidboot.serialno=twoyi0001 ",
+            "androidboot.verifiedbootstate=green ",
+            "androidboot.space=false ",
+            "androidboot.mode=normal ",
+            "androidboot.vbmeta.device=virtual ",
+            "androidboot.vbmeta.avb_version=1.2 ",
+            "androidboot.baseband=unknown ",
+            "androidboot.kerneltype=twoyi ",
+            "androidboot.bootreason=kernel-replacement ",
+            // CPU ABI info — required by Zygote to decide which zygote to start.
+            // Without these, Zygote cannot boot.
+            "androidboot.product.cpu.abi=arm64-v8a ",
+            "androidboot.product.cpu.abilist={} ",
+            "androidboot.product.cpu.abilist64=arm64-v8a ",
+            "{}",
+            // Additional boot params Android expects
+            "androidboot.veritymode=enforcing ",
+            "androidboot.fstab_suffix=default ",
+            "androidboot.zygote={} ",
+            // 6-Z378: the Android emulator boot contract. init's
+            // ProcessKernelCmdline (property_service.cpp) runs its ro.kernel.*
+            // export pass ONLY when pass 1 saw a bare "qemu" key on the cmdline
+            // (the for_emulator gate — vendored reference:
+            // docs/reference/aosp-init/property_service.cpp). Without it
+            // ro.kernel.qemu is never set and every emulator-conditional guest
+            // consumer breaks. rn334 decode: goldfish-ril's isInEmulator()
+            // (device/generic/goldfish radio/ril/misc.c) is a pure
+            // __system_property_get("ro.kernel.qemu") existence probe → false →
+            // RIL_Init returned NULL → RIL_register(NULL) early-returned (the
+            // configureRpcThreadpool in radio::registerService never ran) →
+            // rild's rilc_thread_pool() hit libhwbinder's LOG_ALWAYS_FATAL
+            // "HIDL joinRpcThreadpool without calling configureRpcThreadPool."
+            // → init restart loop 22×. The recovery cmdline already carries
+            // qemu=1 (lib.rs twrp-cmdline); the android boot now matches the
+            // reference ranchu boot (init.ranchu.rc consumers included).
+            "qemu=1 ",
+            "kpti=off ",
+            "ssbd=force-off ",
+            "rcu_nocbs=0-7 ",
+            "rw",
+            "\n"
+        ),
+        abilist, abilist32, zygote
     );
-    write_file(proc_dir, "cmdline", content)
+    write_file(proc_dir, "cmdline", &content)
 }
 
 /// `/proc/mounts` and `/proc/self/mounts` — list of the guest's mounts.

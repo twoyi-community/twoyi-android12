@@ -6639,69 +6639,156 @@ fn normalize_linkerconfig_perms(rootfs: &str) {
 /// `/system/etc/ld.config.txt` fallback; redroid 12 ships none (only the
 /// generated config), so the bind view is boot-critical.
 ///
-/// The bind's only semantic effect is exposing bootstrap/ld.config.txt at
-/// `/linkerconfig/ld.config.txt`; represent it as a relative symlink that
-/// follows whatever the staged linkerconfig writes this boot (it
-/// truncates the bootstrap file in place). kr64 path translation maps the
-/// guest path to `{rootfs}/linkerconfig/ld.config.txt` and the kernel
-/// resolves the relative link inside the rootfs. Stale regular files or
-/// old links are replaced idempotently.
+/// 6-Z600: rn11 proved the relative-symlink bind-view emulation from
+/// 6-Z591b is NOT usable by Android 12's bionic linker: the linker opens
+/// `/linkerconfig/ld.config.txt` with `O_NOFOLLOW`, so a symlink returns
+/// ELOOP ("error reading file \"/linkerconfig/ld.config.txt\": Too many
+/// symbolic links encountered") and EVERY guest exec falls back to the
+/// legacy namespace-less config (1340 warnings, CANNOT LINK for
+/// libandroidicu.so/libstatssocket.so/...). A real device has a regular
+/// file there: init binds `/linkerconfig/bootstrap` over `/linkerconfig`
+/// and later runs `linkerconfig` (or, on this flattened-APEX rootfs, the
+/// pre-generated APEX-aware config is already in the bind view).
 ///
-/// The redroid12 rootfs ships `linkerconfig/` EMPTY: the `bootstrap/` and
-/// `default/` subdirs are created by init.rc early-init's `mkdir` builtins
-/// at ~+500ms, i.e. AFTER boot prep. That is fine for the symlink itself
-/// (the target need not exist yet): boot prep creates the dangling
-/// `ld.config.txt -> bootstrap/ld.config.txt` link and init.rc early-init
-/// then creates `bootstrap/` and runs `linkerconfig --target
-/// /linkerconfig/bootstrap`, whose `bootstrap/ld.config.txt` write makes
-/// the link live for every later guest exec. Gated on the presence of the
-/// AOSP 12 `system/bin/bootstrap/linkerconfig` binary so older rootfs
-/// (Android 8.1/11, static /system/etc/ld.config.txt) are left untouched.
-fn ensure_linkerconfig_ld_config_view(rootfs: &str) {
-    #[cfg(unix)]
-    {
-        let lc_dir = format!("{}/linkerconfig", rootfs);
-        let lc_bin = format!("{}/system/bin/bootstrap/linkerconfig", rootfs);
-        if !Path::new(&lc_bin).exists() {
-            return;
-        }
-        if !Path::new(&lc_dir).is_dir() {
-            if let Err(e) = std::fs::create_dir_all(&lc_dir) {
-                warning!("[KR64] 6-Z591b: failed to create {}: {}", lc_dir, e);
-                return;
-            }
-        }
-        let link = format!("{}/ld.config.txt", lc_dir);
-        let want = "bootstrap/ld.config.txt";
-        let mut existed = false;
-        if let Ok(meta) = std::fs::symlink_metadata(&link) {
-            existed = true;
-            if meta.file_type().is_symlink() {
-                if let Ok(cur) = std::fs::read_link(&link) {
-                    if cur == Path::new(want) {
-                        return;
-                    }
+/// In the twoyi no-namespace path init's `mount --bind` is virtualized by
+/// the loader shim (returns 0, no kernel mount), so the guest reads
+/// `{rootfs}/linkerconfig/ld.config.txt` directly. We therefore
+/// materialize the FINAL APEX-aware linkerconfig output as REGULAR files
+/// (never symlinks) before init starts:
+///   - `linkerconfig/ld.config.txt` (the 152 KB namespace config)
+///   - `linkerconfig/apex.libraries.config.txt`
+///   - `linkerconfig/<apex>/ld.config.txt` for the 8 APEXes the host emits
+/// The payload is the exact host ground truth captured by probe #3 from a
+/// booted `redroid:12.0.0_64only-latest` container built from this same
+/// rootfs (host `/linkerconfig` after `update_linker_config`), embedded at
+/// compile time (~400 KB total). `ro.apex.updatable=false` keeps init from
+/// re-running `update_linker_config` and overwriting it; init's early-init
+/// `bootstrap/linkerconfig` run only writes `linkerconfig/bootstrap/`
+/// (the directory the real bind mount would hide), leaving the root view
+/// intact. Gated on the AOSP 12 `system/bin/bootstrap/linkerconfig`
+/// binary so older rootfs (Android 8.1/11, static
+/// `/system/etc/ld.config.txt`) are left untouched.
+const LINKERCONFIG12_MAIN: &[u8] =
+    include_bytes!("../assets/linkerconfig12/ld.config.txt");
+const LINKERCONFIG12_APEX_LIBS: &[u8] =
+    include_bytes!("../assets/linkerconfig12/apex.libraries.config.txt");
+const LINKERCONFIG12_PER_APEX: [(&str, &[u8]); 8] = [
+    (
+        "com.android.adbd",
+        include_bytes!("../assets/linkerconfig12/com.android.adbd/ld.config.txt"),
+    ),
+    (
+        "com.android.art",
+        include_bytes!("../assets/linkerconfig12/com.android.art/ld.config.txt"),
+    ),
+    (
+        "com.android.conscrypt",
+        include_bytes!("../assets/linkerconfig12/com.android.conscrypt/ld.config.txt"),
+    ),
+    (
+        "com.android.media",
+        include_bytes!("../assets/linkerconfig12/com.android.media/ld.config.txt"),
+    ),
+    (
+        "com.android.media.swcodec",
+        include_bytes!("../assets/linkerconfig12/com.android.media.swcodec/ld.config.txt"),
+    ),
+    (
+        "com.android.os.statsd",
+        include_bytes!("../assets/linkerconfig12/com.android.os.statsd/ld.config.txt"),
+    ),
+    (
+        "com.android.runtime",
+        include_bytes!("../assets/linkerconfig12/com.android.runtime/ld.config.txt"),
+    ),
+    (
+        "com.android.sdkext",
+        include_bytes!("../assets/linkerconfig12/com.android.sdkext/ld.config.txt"),
+    ),
+];
+
+/// Write `bytes` to `path` as a REGULAR file (0644), atomically via a
+/// temporary rename. Returns Ok(true) when the path was created or
+/// replaced, Ok(false) when an identical regular file was already there.
+/// A symlink (even one resolving to identical bytes) is always replaced:
+/// bionic's O_NOFOLLOW opens reject it with ELOOP.
+fn materialize_regular_file(path: &str, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_file() {
+            if let Ok(existing) = std::fs::read(path) {
+                if existing == bytes {
+                    return Ok(false);
                 }
             }
-            if std::fs::remove_file(&link).is_err() {
-                // Unexpected directory at the link path — leave it alone.
-                return;
+        } else {
+            // stale symlink (old 6-Z591b bind view) — remove before rename
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = format!("{}.kr64tmp", path);
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
+fn ensure_linkerconfig_ld_config_view(rootfs: &str) {
+    let lc_dir = format!("{}/linkerconfig", rootfs);
+    let lc_bin = format!("{}/system/bin/bootstrap/linkerconfig", rootfs);
+    if !Path::new(&lc_bin).exists() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(&lc_dir) {
+        warning!("[KR64] 6-Z600: failed to create {}: {}", lc_dir, e);
+        return;
+    }
+    let mut wrote = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    let mut jobs: Vec<(String, &[u8])> = Vec::with_capacity(2 + LINKERCONFIG12_PER_APEX.len());
+    jobs.push((format!("{}/ld.config.txt", lc_dir), LINKERCONFIG12_MAIN));
+    jobs.push((
+        format!("{}/apex.libraries.config.txt", lc_dir),
+        LINKERCONFIG12_APEX_LIBS,
+    ));
+    for (module, payload) in LINKERCONFIG12_PER_APEX {
+        jobs.push((format!("{}/{}/ld.config.txt", lc_dir, module), payload));
+    }
+    for (path, payload) in &jobs {
+        match materialize_regular_file(path, payload) {
+            Ok(true) => wrote += 1,
+            Ok(false) => {}
+            Err(e) => {
+                warning!("[KR64] 6-Z600: cannot materialize {}: {}", path, e);
+                failed.push((*path).clone());
             }
         }
-        match symlink(want, &link) {
-            Ok(()) => info!(
-                "[KR64] 6-Z591b: linkerconfig bind view {} {}/ld.config.txt -> {} (guest /linkerconfig + /linkerconfig/bootstrap)",
-                if existed { "replaced" } else { "materialized" },
-                lc_dir,
-                want
-            ),
-            Err(e) => warning!(
-                "[KR64] 6-Z591b: failed to create {}/ld.config.txt -> {}: {}",
-                lc_dir,
-                want,
-                e
-            ),
-        }
+    }
+    let total_bytes: usize = LINKERCONFIG12_MAIN.len()
+        + LINKERCONFIG12_APEX_LIBS.len()
+        + LINKERCONFIG12_PER_APEX.iter().map(|(_, b)| b.len()).sum::<usize>();
+    if failed.is_empty() {
+        info!(
+            "[KR64] 6-Z600: linkerconfig APEX-aware view ready at {} ({} regular file(s), {} bytes; wrote/updated {}, already-identical {}) — no O_NOFOLLOW symlink ELOOP",
+            lc_dir,
+            jobs.len(),
+            total_bytes,
+            wrote,
+            jobs.len() - wrote
+        );
+    } else {
+        warning!(
+            "[KR64] 6-Z600: linkerconfig APEX-aware view INCOMPLETE at {} ({} file(s) failed: {})",
+            lc_dir,
+            failed.len(),
+            failed.join(", ")
+        );
     }
 }
 
